@@ -9,6 +9,8 @@ import 'screens/admin_screen.dart';
 import 'screens/auth_screen.dart';
 import 'screens/field_screen.dart';
 import 'theme.dart';
+import 'update_service.dart';
+import 'widgets/update_dialog.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -56,6 +58,31 @@ class _HomeShellState extends State<HomeShell> {
   void initState() {
     super.initState();
     _restoreAuth();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkForLiveUpdate(silent: true));
+  }
+
+  Future<void> _checkForLiveUpdate({bool silent = true}) async {
+    final info = await UpdateService.checkForUpdate();
+    if (!mounted) return;
+    if (info != null && info.hasUpdate) {
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => UpdateDialog(lang: widget.lang, info: info),
+      );
+    } else if (!silent) {
+      final ver = info?.currentVersion ?? await UpdateService.getCurrentVersion();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppColors.carbon,
+          content: Text(
+            widget.lang.t('সর্বশেষ সংস্করণ (v$ver) ইনস্টল আছে।', 'Already on latest version (v$ver).'),
+            style: AppTheme.bn(12),
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> _restoreAuth() async {
@@ -116,6 +143,13 @@ class _HomeShellState extends State<HomeShell> {
         title: Text(widget.lang.t('সার্ভার URL', 'Server URL'), style: AppTheme.bn(15, weight: FontWeight.w700)),
         content: TextField(controller: ctrl, decoration: const InputDecoration(hintText: 'https://...onrender.com')),
         actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _checkForLiveUpdate(silent: false);
+            },
+            child: Text(widget.lang.t('আপডেট চেক', 'Check Update'), style: const TextStyle(color: AppColors.signal)),
+          ),
           TextButton(onPressed: () => Navigator.pop(ctx), child: Text(widget.lang.t('বাতিল', 'Cancel'))),
           ElevatedButton(
             onPressed: () async {

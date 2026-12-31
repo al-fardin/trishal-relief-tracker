@@ -2,8 +2,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:trishal_survey/i18n.dart';
 import 'package:trishal_survey/main.dart';
+import 'package:trishal_survey/update_service.dart';
 
 void main() {
+  test('Semantic version comparison detects newer releases accurately', () {
+    expect(UpdateService.isNewerVersion('1.2.1', '1.2.0'), isTrue);
+    expect(UpdateService.isNewerVersion('2.0.0', '1.9.9'), isTrue);
+    expect(UpdateService.isNewerVersion('1.2.0', '1.2.0'), isFalse);
+    expect(UpdateService.isNewerVersion('1.1.0', '1.2.0'), isFalse);
+  });
+
   testWidgets('App starts on Auth screen with Login, Register, and BN/EN toggle', (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
     final lang = LangController();

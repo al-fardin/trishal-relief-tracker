@@ -129,6 +129,59 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     });
   }));
 
+  // --- AUTO LIVE APP UPDATE VERSION CHECK (GitHub Releases + Cache) ---
+  let cachedVersionInfo = null;
+  let cachedVersionAt = 0;
+
+  app.get('/api/app-version', asyncHandler(async (_req, res) => {
+    const now = Date.now();
+    if (cachedVersionInfo && now - cachedVersionAt < 2 * 60_000) {
+      return res.json(cachedVersionInfo);
+    }
+
+    const repo = process.env.GITHUB_REPO || 'al-fardin/trishal-relief-tracker';
+    const fallback = {
+      latest_version: process.env.LATEST_APP_VERSION || '1.2.0',
+      apk_url: `https://github.com/${repo}/releases/latest/download/trishal-survey-arm64.apk`,
+      release_url: `https://github.com/${repo}/releases/latest`,
+      release_notes: 'ত্রিশাল সহায়তা জরিপ সর্বশেষ সংস্করণ।',
+      arch: 'arm64-v8a',
+      force_update: false
+    };
+
+    try {
+      const ghRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'trishal-relief-tracker' },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (ghRes.ok) {
+        const rel = await ghRes.json();
+        const tag = String(rel.tag_name || 'v1.2.0').replace(/^v/i, '');
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        const arm64Asset =
+          assets.find((a) => /arm64.*\.apk$/i.test(a.name)) ||
+          assets.find((a) => /\.apk$/i.test(a.name));
+
+        cachedVersionInfo = {
+          latest_version: tag,
+          apk_url: arm64Asset?.browser_download_url || fallback.apk_url,
+          apk_size_bytes: arm64Asset?.size || 0,
+          release_url: rel.html_url || fallback.release_url,
+          release_notes: rel.body || fallback.release_notes,
+          published_at: rel.published_at || new Date().toISOString(),
+          arch: 'arm64-v8a',
+          force_update: false
+        };
+        cachedVersionAt = now;
+        return res.json(cachedVersionInfo);
+      }
+    } catch {
+      // fall through cleanly to fallback
+    }
+
+    res.json(fallback);
+  }));
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,

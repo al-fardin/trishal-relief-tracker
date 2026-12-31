@@ -26,10 +26,14 @@ async function runTests() {
   ws.on('message', (raw) => receivedEvents.push(JSON.parse(raw.toString())));
 
   try {
-    // 0. Verify /api/ping keep-alive endpoint
+    // 0. Verify /api/ping keep-alive & /api/app-version auto-update endpoint
     const pingRes = await fetch(`${baseUrl}/api/ping`).then((r) => r.json());
     assert.equal(pingRes.ok, true);
     assert.equal(pingRes.keep_alive_interval_min, 10);
+
+    const verRes = await fetch(`${baseUrl}/api/app-version`).then((r) => r.json());
+    assert.ok(verRes.latest_version);
+    assert.ok(verRes.apk_url.includes('.apk'));
 
     // 1. Verify all 13 Trishal areas
     const areasRes = await fetch(`${baseUrl}/api/areas`).then((r) => r.json());

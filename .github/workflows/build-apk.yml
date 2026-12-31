@@ -1,4 +1,4 @@
-name: Build & Release Android APK
+name: Build & Release Compact ARM64 Android APK
 
 on:
   push:
@@ -18,6 +18,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Extract App Version from pubspec.yaml
+        id: ver
+        run: |
+          VER=$(grep -E '^version:' flutter_app/pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "Detected Flutter app version: $VER (tag v$VER)"
+
       - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
@@ -34,35 +42,39 @@ jobs:
         working-directory: flutter_app
         run: flutter pub get
 
-      - name: Build Release APK
+      - name: Build Compact ARM64 Release APK
         working-directory: flutter_app
         run: |
           flutter build apk --release \
+            --target-platform android-arm64 \
+            --split-per-abi \
+            --obfuscate \
+            --split-debug-info=build/debug-info \
             --dart-define=API_BASE_URL=https://trishal-relief-tracker.onrender.com
 
-      - name: Copy & rename APK
+      - name: Prepare ARM64 APK asset
         run: |
-          cp flutter_app/build/app/outputs/flutter-apk/app-release.apk trishal-survey-latest.apk
+          cp flutter_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk trishal-survey-arm64.apk
+          ls -lh trishal-survey-arm64.apk
 
-      - name: Upload APK Artifact
+      - name: Upload Compact ARM64 APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: trishal-survey-android-apk
-          path: trishal-survey-latest.apk
+          name: trishal-survey-arm64-apk
+          path: trishal-survey-arm64.apk
 
-      - name: Publish Direct Download on GitHub Releases
+      - name: Publish Compact ARM64 Release (Auto-Update Source)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: "Trishal Survey Android App (v1.1.0)"
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "Trishal Survey ARM64 (${{ steps.ver.outputs.tag }})"
           body: |
-            ত্রিশাল সহায়তা জরিপ Android APK (v1.1.0)
-            - শুরুতেই অ্যাকাউন্ট তৈরি ও লগইন সিস্টেম
-            - অ্যাডমিনের জন্য আলাদা পারমিশন ও অনুমোদন সিস্টেম
-            - সাধারণ কর্মীর জন্য ম্যাপ-মুক্ত ডাটা এন্ট্রি + শুরু থেকে শেষ পর্যন্ত ব্যাকগ্রাউন্ড GPS ও দূরত্ব পরিমাপ
-            - অ্যাডমিন প্যানেলে HD লাইভ ম্যাপ ও পাথওয়ে ট্র্যাকিং
-            - **Live Backend:** https://trishal-relief-tracker.onrender.com
-          files: trishal-survey-latest.apk
+            ত্রিশাল সহায়তা জরিপ — কম্প্যাক্ট `arm64-v8a` Android APK (${{ steps.ver.outputs.tag }})
+            - কম্প্যাক্ট ARM64 + R8 শ্রিংক বিল্ড (দ্রুত ডাউনলোড)
+            - বিল্ট-ইন অটো লাইভ আপডেট ডাউনলোড ও ইনস্টলার
+            - শুরুতেই অ্যাকাউন্ট তৈরি/লগইন, অ্যাডমিন পারমিশন সিস্টেম ও ম্যাপ-মুক্ত কর্মী ট্র্যাকিং
+            - **Live Server:** https://trishal-relief-tracker.onrender.com
+          files: trishal-survey-arm64.apk
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

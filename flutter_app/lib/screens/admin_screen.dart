@@ -32,6 +32,7 @@ class _AdminScreenState extends State<AdminScreen> {
 
   List<AreaModel> _areas = [];
   List<WorkerModel> _workers = [];
+  List<WorkerModel> _pendingAdmins = [];
   List<BeneficiaryModel> _beneficiaries = [];
   List<SessionModel> _sessions = [];
   StatsModel _stats = StatsModel();
@@ -74,6 +75,8 @@ class _AdminScreenState extends State<AdminScreen> {
                 type == 'NEW_SUBMISSION' ||
                 type == 'SUBMISSION_VERIFIED' ||
                 type == 'SESSION_STARTED' ||
+                type == 'ADMIN_REQUESTED' ||
+                type == 'ADMIN_REQUEST_UPDATED' ||
                 type == 'AREA_UPDATED') {
               _loadAll(silent: true);
             }
@@ -98,6 +101,7 @@ class _AdminScreenState extends State<AdminScreen> {
         ApiService.getBeneficiaries(areaId: _areaFilter, wardNo: _wardFilter, status: _statusFilter),
         ApiService.getSessions(),
         ApiService.getStats(),
+        ApiService.getAdminRequests(),
       ]);
 
       final areas = results[0] as List<AreaModel>;
@@ -105,11 +109,13 @@ class _AdminScreenState extends State<AdminScreen> {
       final bens = results[2] as List<BeneficiaryModel>;
       final sessions = results[3] as List<SessionModel>;
       final stats = results[4] as StatsModel;
+      final adminReq = results[5] as ({List<WorkerModel> pending, List<WorkerModel> admins});
 
       if (!mounted) return;
       setState(() {
         _areas = areas;
         _workers = workers;
+        _pendingAdmins = adminReq.pending;
         _beneficiaries = bens;
         _sessions = sessions;
         _stats = stats;
@@ -837,6 +843,61 @@ class _AdminScreenState extends State<AdminScreen> {
     return ListView(
       padding: const EdgeInsets.all(10),
       children: [
+        BracketCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(l.t('অ্যাডমিন পারমিশন অনুরোধ', 'Admin Permission Requests'), style: AppTheme.bn(12, weight: FontWeight.w700, color: AppColors.signal)),
+                  Text('[${_pendingAdmins.length}]', style: AppTheme.geo(10, color: AppColors.signal)),
+                ],
+              ),
+              const SizedBox(height: 6),
+              if (_pendingAdmins.isEmpty)
+                Text(l.t('কোনো অপেক্ষমাণ অনুরোধ নেই।', 'No pending admin requests.'), style: AppTheme.bn(11, color: AppColors.muted))
+              else
+                ..._pendingAdmins.map(
+                  (req) => Container(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(color: const Color(0xFF17110D), border: Border.all(color: AppColors.signal.withValues(alpha: 0.5))),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(req.name, style: AppTheme.bn(12, weight: FontWeight.w700)),
+                              Text(req.phone, style: AppTheme.geo(10, color: AppColors.muted)),
+                              if (req.requestNote.isNotEmpty) Text(req.requestNote, style: AppTheme.bn(10, color: AppColors.white)),
+                            ],
+                          ),
+                        ),
+                        ElevatedButton(
+                          onPressed: () async {
+                            await ApiService.decideAdminRequest(req.id, 'approved');
+                            _loadAll(silent: true);
+                          },
+                          child: Text(l.t('অনুমোদন', 'Approve'), style: const TextStyle(fontSize: 11)),
+                        ),
+                        const SizedBox(width: 4),
+                        OutlinedButton(
+                          onPressed: () async {
+                            await ApiService.decideAdminRequest(req.id, 'rejected');
+                            _loadAll(silent: true);
+                          },
+                          child: Text(l.t('বাতিল', 'Reject'), style: const TextStyle(fontSize: 11)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
         Text(l.t('ফিল্ড কর্মী', 'Field Workers'), style: AppTheme.bn(13, weight: FontWeight.w700, color: AppColors.signal)),
         const SizedBox(height: 6),
         ..._workers.map(

@@ -179,7 +179,100 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     res.json({ area: updated });
   }));
 
-  // --- AUTH ---
+  const AUTH_SECRET = process.env.AUTH_SECRET || 'trishal-relief-auth-secret-2027';
+  const ADMIN_INVITE_CODE = process.env.ADMIN_INVITE_CODE || 'TRISHAL-ADMIN-2027';
+
+  function signToken(user) {
+    const payload = Buffer.from(JSON.stringify({ id: user.id, role: user.role, phone: user.phone })).toString('base64url');
+    const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+
+  // --- AUTH: REGISTER (Normal Worker instant | Admin requires Invite Code or Existing Admin Approval) ---
+  app.post('/api/auth/register', asyncHandler(async (req, res) => {
+    const {
+      name,
+      phone,
+      pin,
+      role = 'worker',
+      assigned_area_id = 'trishal-pourashava',
+      assigned_ward_no = 1,
+      invite_code = '',
+      request_note = ''
+    } = req.body || {};
+
+    const cleanName = String(name || '').trim();
+    const cleanPhone = String(phone || '').trim();
+    const cleanPin = String(pin || '').trim();
+
+    if (!cleanName || !cleanPhone || cleanPin.length < 4) {
+      return res.status(400).json({ error: 'নাম, মোবাইল নম্বর এবং কমপক্ষে ৪ ডিজিটের পিন দিন।' });
+    }
+
+    const exists = await store.get('SELECT id FROM workers WHERE phone = ?', cleanPhone);
+    if (exists) {
+      return res.status(409).json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যেই অ্যাকাউন্ট রয়েছে। লগইন করুন।' });
+    }
+
+    const wantsAdmin = role === 'admin';
+    const hasValidInvite = wantsAdmin && String(invite_code || '').trim() === ADMIN_INVITE_CODE;
+    const finalRole = wantsAdmin ? 'admin' : 'worker';
+    const adminStatus = !wantsAdmin || hasValidInvite ? 'approved' : 'pending';
+    const isActive = adminStatus === 'approved' ? 1 : 0;
+    const id = `${wantsAdmin ? 'adm' : 'wrk'}-${crypto.randomBytes(4).toString('hex')}`;
+
+    await store.run(
+      `INSERT INTO workers (id, name, phone, pin, role, assigned_area_id, assigned_ward_no, admin_status, request_note, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      cleanName,
+      cleanPhone,
+      cleanPin,
+      finalRole,
+      assigned_area_id || 'trishal-pourashava',
+      Number(assigned_ward_no) || 1,
+      adminStatus,
+      String(request_note || '').trim(),
+      isActive
+    );
+
+    const created = await store.get(
+      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en,
+              a.center_lat as area_center_lat, a.center_lng as area_center_lng, a.radius_m as area_radius_m
+       FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id WHERE w.id = ?`,
+      id
+    );
+
+    if (adminStatus === 'pending') {
+      await logAudit('ADMIN_REQUESTED', cleanName, id, `${cleanName} (${cleanPhone}) অ্যাডমিন অ্যাকাউন্টের অনুমোদনের অনুরোধ করেছেন।`);
+      broadcast('ADMIN_REQUESTED', created);
+      return res.status(202).json({
+        status: 'pending',
+        message_bn: 'অ্যাডমিন অনুমোদনের অনুরোধ পাঠানো হয়েছে। বর্তমান অ্যাডমিন অনুমোদন করলে লগইন করতে পারবেন।',
+        message_en: 'Admin permission request sent. You can sign in once an existing admin approves.',
+        user: created
+      });
+    }
+
+    await logAudit(
+      wantsAdmin ? 'ADMIN_CREATED' : 'USER_REGISTERED',
+      cleanName,
+      id,
+      wantsAdmin
+        ? `${cleanName} ইনভাইট কোডের মাধ্যমে অ্যাডমিন অ্যাকাউন্ট তৈরি করেছেন।`
+        : `${cleanName} সাধারণ কর্মী হিসেবে নিবন্ধন করেছেন।`
+    );
+    broadcast(wantsAdmin ? 'ADMIN_REQUEST_UPDATED' : 'WORKER_CREATED', created);
+
+    res.status(201).json({
+      status: 'approved',
+      user: created,
+      activeSession: null,
+      token: signToken(created)
+    });
+  }));
+
+  // --- AUTH: LOGIN ---
   app.post('/api/auth/login', asyncHandler(async (req, res) => {
     const { phone, pin } = req.body || {};
     if (!phone || !pin) {
@@ -190,7 +283,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
               a.center_lat as area_center_lat, a.center_lng as area_center_lng, a.radius_m as area_radius_m
        FROM workers w
        LEFT JOIN areas a ON a.id = w.assigned_area_id
-       WHERE w.phone = ? AND w.pin = ? AND w.is_active = 1`,
+       WHERE w.phone = ? AND w.pin = ?`,
       String(phone).trim(),
       String(pin).trim()
     );
@@ -198,12 +291,91 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     if (!user) {
       return res.status(401).json({ error: 'ভুল মোবাইল নম্বর বা পিন!' });
     }
+    if (user.role === 'admin' && user.admin_status === 'pending') {
+      return res.status(403).json({
+        code: 'ADMIN_PENDING',
+        error: 'আপনার অ্যাডমিন অ্যাকাউন্টটি এখনো অনুমোদনের অপেক্ষায় আছে।'
+      });
+    }
+    if (user.admin_status === 'rejected' || Number(user.is_active) === 0) {
+      return res.status(403).json({
+        code: 'ACCOUNT_DISABLED',
+        error: 'এই অ্যাকাউন্টটি অনুমোদিত নয় বা বন্ধ করা হয়েছে।'
+      });
+    }
+
     const activeSession = await store.get(
       `SELECT * FROM field_sessions WHERE worker_id = ? AND status = 'active' ORDER BY started_at DESC LIMIT 1`,
       user.id
     );
 
-    res.json({ user, activeSession: activeSession || null });
+    res.json({ user, activeSession: activeSession || null, token: signToken(user) });
+  }));
+
+  // --- ADMIN PERMISSION REQUESTS ---
+  app.get('/api/admin/requests', asyncHandler(async (_req, res) => {
+    const pending = await store.all(
+      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en
+       FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id
+       WHERE w.role = 'admin' AND w.admin_status = 'pending'
+       ORDER BY w.created_at DESC`
+    );
+    const admins = await store.all(
+      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en
+       FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id
+       WHERE w.role = 'admin' AND w.admin_status = 'approved'
+       ORDER BY w.created_at ASC`
+    );
+    res.json({ pending, admins });
+  }));
+
+  app.patch('/api/admin/requests/:id', asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { decision } = req.body || {};
+    if (!['approved', 'rejected'].includes(decision)) {
+      return res.status(400).json({ error: 'decision must be approved or rejected' });
+    }
+    const target = await store.get('SELECT * FROM workers WHERE id = ?', id);
+    if (!target) return res.status(404).json({ error: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+
+    await store.run(
+      `UPDATE workers SET admin_status = ?, is_active = ? WHERE id = ?`,
+      decision,
+      decision === 'approved' ? 1 : 0,
+      id
+    );
+
+    const updated = await store.get(
+      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id WHERE w.id = ?`,
+      id
+    );
+    await logAudit(
+      decision === 'approved' ? 'ADMIN_APPROVED' : 'ADMIN_REJECTED',
+      'অ্যাডমিন',
+      id,
+      `"${target.name}" (${target.phone})-এর অ্যাডমিন পারমিশন ${decision === 'approved' ? 'অনুমোদন' : 'বাতিল'} করা হয়েছে।`
+    );
+    broadcast('ADMIN_REQUEST_UPDATED', updated);
+    res.json({ user: updated });
+  }));
+
+  app.patch('/api/admin/promote/:id', asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { role } = req.body || {};
+    if (!['admin', 'worker'].includes(role)) {
+      return res.status(400).json({ error: 'Invalid role' });
+    }
+    const target = await store.get('SELECT * FROM workers WHERE id = ?', id);
+    if (!target) return res.status(404).json({ error: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+
+    await store.run(`UPDATE workers SET role = ?, admin_status = 'approved', is_active = 1 WHERE id = ?`, role, id);
+    const updated = await store.get(
+      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id WHERE w.id = ?`,
+      id
+    );
+    await logAudit('ROLE_CHANGED', 'অ্যাডমিন', id, `"${target.name}"-এর রোল "${role}" করা হয়েছে।`);
+    broadcast('ADMIN_REQUEST_UPDATED', updated);
+    res.json({ user: updated });
   }));
 
   // --- WORKERS ---

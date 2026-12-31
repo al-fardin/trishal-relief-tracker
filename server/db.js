@@ -49,6 +49,8 @@ export function initDatabase(dbFilePath = DB_PATH) {
       home_lat REAL,
       home_lng REAL,
       home_label TEXT,
+      admin_status TEXT NOT NULL DEFAULT 'approved',
+      request_note TEXT DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1,
       last_lat REAL,
       last_lng REAL,
@@ -184,6 +186,8 @@ export function initDatabase(dbFilePath = DB_PATH) {
   for (const colDef of migrations) {
     ensureColumn(db, 'beneficiaries', colDef);
   }
+  ensureColumn(db, 'workers', "admin_status TEXT NOT NULL DEFAULT 'approved'");
+  ensureColumn(db, 'workers', "request_note TEXT DEFAULT ''");
 
   // Seed Trishal areas
   const insertArea = db.prepare(`

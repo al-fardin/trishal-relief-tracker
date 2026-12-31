@@ -30,6 +30,8 @@ export interface Worker {
   home_lat: number | null;
   home_lng: number | null;
   home_label?: string;
+  admin_status?: 'approved' | 'pending' | 'rejected';
+  request_note?: string;
   is_active: number;
   last_lat: number | null;
   last_lng: number | null;

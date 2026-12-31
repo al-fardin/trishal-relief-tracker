@@ -30,12 +30,14 @@ export async function createStore({ dbPath, databaseUrl = process.env.DATABASE_U
       connectionTimeoutMillis: 15000
     });
 
-    // Auto-apply schema & Trishal seed on first boot
+    // Auto-apply schema & safe column migrations on boot
     const schemaPath = path.join(__dirname, '..', 'supabase', 'schema.sql');
     if (fs.existsSync(schemaPath)) {
       const schemaSql = fs.readFileSync(schemaPath, 'utf8');
       await pool.query(schemaSql);
     }
+    await pool.query(`ALTER TABLE workers ADD COLUMN IF NOT EXISTS admin_status TEXT NOT NULL DEFAULT 'approved'`);
+    await pool.query(`ALTER TABLE workers ADD COLUMN IF NOT EXISTS request_note TEXT DEFAULT ''`);
 
     return {
       engine: 'supabase-postgres',

@@ -1,4 +1,4 @@
-import { ArrowRight, Camera, LogOut, Play, RefreshCw, Square, Wifi, WifiOff } from 'lucide-react';
+import { ArrowRight, Camera, Play, Radio, RefreshCw, Square, Wifi, WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { captureWatermarkedFrame, generateDemoHouseProofPhoto, haversineMeters } from '../lib/geo';
@@ -11,7 +11,6 @@ import {
   getQueuedSubmissions
 } from '../lib/offlineQueue';
 import type { Area, Beneficiary, FieldSession, GovtAidStatus, LocationPoint, Worker } from '../types';
-import { FieldLiveMap } from './FieldLiveMap';
 
 const CATEGORIES: Array<[string, string]> = [
   ['বিধবা', 'Widow'],
@@ -38,32 +37,57 @@ const GOVT_AID_PROGRAMS: Array<[string, string]> = [
   ['অন্যান্য', 'Other']
 ];
 
-export function FieldApp() {
+function formatDuration(sec: number) {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+interface FieldAppProps {
+  user: Worker;
+  initialSession: FieldSession | null;
+}
+
+/**
+ * Normal User / Field Collector Screen
+ * Strictly NO MAP shown to worker — silent background GPS & distance measurement
+ * from Start until Finish, streamed live to Admin Map!
+ */
+export function FieldApp({ user, initialSession }: FieldAppProps) {
   const { lang, t, areaName, wardLabel, formatDist } = useLang();
 
   const [areas, setAreas] = useState<Area[]>([]);
-  const [demoWorkers, setDemoWorkers] = useState<Worker[]>([]);
-  const [user, setUser] = useState<Worker | null>(null);
-  const [session, setSession] = useState<FieldSession | null>(null);
-  const [selectedWard, setSelectedWard] = useState<number>(1);
+  const [session, setSession] = useState<FieldSession | null>(initialSession);
+  const [selectedWard, setSelectedWard] = useState<number>(user.assigned_ward_no || 1);
 
-  const [loginPhone, setLoginPhone] = useState('01711000001');
-  const [loginPin, setLoginPin] = useState('1234');
-  const [loginErr, setLoginErr] = useState('');
-
+  // Silent Location, Distance, Duration & Motion State (NO MAP!)
   const [gpsMode, setGpsMode] = useState<'real' | 'simulator'>('real');
-  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; accuracy: number } | null>(null);
-  const [trail, setTrail] = useState<Array<{ lat: number; lng: number }>>([]);
+  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; accuracy: number } | null>(() =>
+    user.last_lat != null && user.last_lng != null
+      ? { lat: user.last_lat, lng: user.last_lng, accuracy: 10 }
+      : user.area_center_lat != null && user.area_center_lng != null
+      ? { lat: user.area_center_lat, lng: user.area_center_lng, accuracy: 10 }
+      : null
+  );
   const [gpsError, setGpsError] = useState('');
-  const [walkedMeters, setWalkedMeters] = useState(0);
+  const [walkedMeters, setWalkedMeters] = useState<number>(initialSession?.total_distance_m || 0);
+  const [shiftSeconds, setShiftSeconds] = useState(0);
   const [dwellSeconds, setDwellSeconds] = useState(0);
   const [stepsCount, setStepsCount] = useState(0);
+  const [entriesInShift, setEntriesInShift] = useState<number>(initialSession?.submissions_count || 0);
   const [motionChecked, setMotionChecked] = useState(false);
-  const [autoWalking, setAutoWalking] = useState(false);
+  const [finishedSummary, setFinishedSummary] = useState<{
+    distanceM: number;
+    durationSec: number;
+    entries: number;
+  } | null>(null);
 
   const [simulateOffline, setSimulateOffline] = useState(false);
   const [queuedCount, setQueuedCount] = useState(0);
 
+  // Live Camera
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -71,6 +95,7 @@ export function FieldApp() {
   const [photoMeta, setPhotoMeta] = useState<{ lat: number; lng: number; capturedAt: string } | null>(null);
 
   const formStartTimeRef = useRef<number | null>(null);
+  const shiftStartRef = useRef<number | null>(initialSession ? new Date(initialSession.started_at).getTime() : null);
 
   const [form, setForm] = useState({
     full_name: '',
@@ -98,7 +123,6 @@ export function FieldApp() {
 
   const lastSentPosRef = useRef<{ lat: number; lng: number } | null>(null);
   const dwellAnchorRef = useRef<{ lat: number; lng: number; arrivedAt: number } | null>(null);
-  const simStepRef = useRef(0);
   const watchIdRef = useRef<number | null>(null);
   const lastStepTsRef = useRef(0);
 
@@ -108,20 +132,35 @@ export function FieldApp() {
 
   useEffect(() => {
     api.getAreas().then((r) => setAreas(r.areas)).catch(() => {});
-    api.getWorkers().then((r) => setDemoWorkers(r.workers)).catch(() => {});
     refreshQueueCount();
   }, [refreshQueueCount]);
 
   const currentArea = useMemo(
-    () => areas.find((a) => a.id === user?.assigned_area_id) || null,
-    [areas, user?.assigned_area_id]
+    () => areas.find((a) => a.id === user.assigned_area_id) || null,
+    [areas, user.assigned_area_id]
   );
 
-  const areaWards = useMemo(() => {
-    const count = currentArea?.wards || 9;
-    return Array.from({ length: count }, (_, i) => i + 1);
-  }, [currentArea]);
+  const areaWards = useMemo(
+    () => Array.from({ length: currentArea?.wards || 9 }, (_, i) => i + 1),
+    [currentArea]
+  );
 
+  // Shift duration + Dwell timer
+  useEffect(() => {
+    if (!session) return;
+    if (!shiftStartRef.current) shiftStartRef.current = Date.now();
+    const timer = window.setInterval(() => {
+      if (shiftStartRef.current) {
+        setShiftSeconds(Math.max(0, Math.floor((Date.now() - shiftStartRef.current) / 1000)));
+      }
+      if (dwellAnchorRef.current) {
+        setDwellSeconds(Math.max(0, Math.floor((Date.now() - dwellAnchorRef.current.arrivedAt) / 1000)));
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [session]);
+
+  // Accelerometer step detection
   useEffect(() => {
     if (!session || gpsMode !== 'real' || typeof window === 'undefined' || !('DeviceMotionEvent' in window)) return;
     const handler = (ev: DeviceMotionEvent) => {
@@ -139,32 +178,19 @@ export function FieldApp() {
     return () => window.removeEventListener('devicemotion', handler);
   }, [session, gpsMode]);
 
-  useEffect(() => {
-    if (!session || !currentPos) return;
-    if (!dwellAnchorRef.current) {
-      dwellAnchorRef.current = { lat: currentPos.lat, lng: currentPos.lng, arrivedAt: Date.now() };
-      setDwellSeconds(0);
-    } else {
-      const dist = haversineMeters(dwellAnchorRef.current.lat, dwellAnchorRef.current.lng, currentPos.lat, currentPos.lng);
-      if (dist > 25) {
-        dwellAnchorRef.current = { lat: currentPos.lat, lng: currentPos.lng, arrivedAt: Date.now() };
-        setDwellSeconds(0);
-      }
-    }
-    const interval = window.setInterval(() => {
-      if (dwellAnchorRef.current) {
-        setDwellSeconds(Math.floor((Date.now() - dwellAnchorRef.current.arrivedAt) / 1000));
-      }
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [session, currentPos]);
-
   const recordLocationPoint = useCallback(
     async (lat: number, lng: number, accuracy: number, source: 'gps' | 'simulated', activeSes?: FieldSession | null) => {
       const targetSes = activeSes ?? session;
       setCurrentPos({ lat, lng, accuracy });
-      setTrail((prev) => [...prev, { lat, lng }]);
-      if (!targetSes || !user) return;
+
+      if (!dwellAnchorRef.current) {
+        dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() };
+      } else if (haversineMeters(dwellAnchorRef.current.lat, dwellAnchorRef.current.lng, lat, lng) > 25) {
+        dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() };
+        setDwellSeconds(0);
+      }
+
+      if (!targetSes) return;
 
       let delta = 0;
       if (lastSentPosRef.current) {
@@ -197,9 +223,10 @@ export function FieldApp() {
         refreshQueueCount();
       }
     },
-    [session, user, simulateOffline, refreshQueueCount]
+    [session, user.id, simulateOffline, refreshQueueCount]
   );
 
+  // Silent Real GPS Tracker (streams to Admin Map live!)
   useEffect(() => {
     if (!session || gpsMode !== 'real') {
       if (watchIdRef.current !== null && navigator.geolocation) {
@@ -209,7 +236,7 @@ export function FieldApp() {
       return;
     }
     if (!navigator.geolocation) {
-      setGpsError(t('GPS সাপোর্ট নেই', 'GPS unavailable'));
+      setGpsError(t('ব্রাউজারে GPS সাপোর্ট নেই', 'GPS unavailable'));
       return;
     }
     watchIdRef.current = navigator.geolocation.watchPosition(
@@ -223,7 +250,7 @@ export function FieldApp() {
           setCurrentPos({ lat: latitude, lng: longitude, accuracy: accuracy || 12 });
         }
       },
-      () => setGpsError(t('GPS পাওয়া যায়নি · টেস্ট মোড ব্যবহার করুন', 'GPS unavailable · use Test mode')),
+      () => setGpsError(t('লোকেশন পারমিশন চালু করুন', 'Enable location permission')),
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
     );
     return () => {
@@ -234,72 +261,63 @@ export function FieldApp() {
     };
   }, [session, gpsMode, recordLocationPoint, lang]);
 
-  const stepSimulateWalk = useCallback(() => {
-    if (!user || !session) return;
-    const baseLat = currentPos?.lat ?? user.area_center_lat ?? 24.5778;
-    const baseLng = currentPos?.lng ?? user.area_center_lng ?? 90.3948;
-    simStepRef.current += 1;
-    const angle = 0.65 + Math.sin(simStepRef.current * 0.4) * 0.25;
-    const nextLat = baseLat + Math.cos(angle) * 0.00014;
-    const nextLng = baseLng + Math.sin(angle) * 0.00014;
-    setMotionChecked(true);
-    setStepsCount((s) => s + 20);
-    recordLocationPoint(nextLat, nextLng, 8, 'simulated');
-  }, [user, session, currentPos, recordLocationPoint]);
-
-  useEffect(() => {
-    if (!autoWalking || !session || gpsMode !== 'simulator') return;
-    const timer = window.setInterval(stepSimulateWalk, 1500);
-    return () => clearInterval(timer);
-  }, [autoWalking, session, gpsMode, stepSimulateWalk]);
-
-  const handleLogin = async (phone = loginPhone, pin = loginPin) => {
-    setLoginErr('');
-    try {
-      const res = await api.login(phone, pin);
-      setUser(res.user);
-      setSession(res.activeSession);
-      setSelectedWard(res.user.assigned_ward_no || 1);
-      const lat = res.user.last_lat ?? res.user.area_center_lat ?? 24.5778;
-      const lng = res.user.last_lng ?? res.user.area_center_lng ?? 90.3948;
-      setCurrentPos({ lat, lng, accuracy: 9 });
-      setTrail([{ lat, lng }]);
-    } catch (err: any) {
-      setLoginErr(err.message);
-    }
-  };
-
   const handleStartShift = async () => {
-    if (!user) return;
-    const startLat = currentPos?.lat ?? user.area_center_lat ?? 24.5778;
-    const startLng = currentPos?.lng ?? user.area_center_lng ?? 90.3948;
+    setFinishedSummary(null);
+    setGpsError('');
+
+    let startLat = currentPos?.lat ?? user.area_center_lat ?? 24.5778;
+    let startLng = currentPos?.lng ?? user.area_center_lng ?? 90.3948;
+    let acc = currentPos?.accuracy ?? 10;
+
+    // Request real GPS location immediately on Start!
+    if (gpsMode === 'real' && navigator.geolocation) {
+      try {
+        const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
+          navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 8000 })
+        );
+        startLat = pos.coords.latitude;
+        startLng = pos.coords.longitude;
+        acc = pos.coords.accuracy || 10;
+      } catch {
+        setGpsError(t('GPS পারমিশন পাওয়া যায়নি — লোকেশন চালু করুন', 'GPS permission not granted'));
+      }
+    }
+
     const res = await api.startSession({
       worker_id: user.id,
       area_id: user.assigned_area_id,
       ward_no: selectedWard,
       lat: startLat,
       lng: startLng,
-      accuracy: currentPos?.accuracy ?? 9,
+      accuracy: acc,
       source: gpsMode === 'simulator' ? 'simulated' : 'gps'
     });
     setSession(res.session);
+    setCurrentPos({ lat: startLat, lng: startLng, accuracy: acc });
     lastSentPosRef.current = { lat: startLat, lng: startLng };
     dwellAnchorRef.current = { lat: startLat, lng: startLng, arrivedAt: Date.now() };
-    setTrail([{ lat: startLat, lng: startLng }]);
+    shiftStartRef.current = Date.now();
     setWalkedMeters(0);
+    setShiftSeconds(0);
     setDwellSeconds(0);
     setStepsCount(0);
+    setEntriesInShift(0);
   };
 
-  const handleEndShift = async () => {
+  const handleFinishShift = async () => {
     if (!session) return;
-    setAutoWalking(false);
     await api.endSession(session.id);
+    setFinishedSummary({
+      distanceM: walkedMeters,
+      durationSec: shiftSeconds,
+      entries: entriesInShift
+    });
     setSession(null);
+    shiftStartRef.current = null;
   };
 
-  const simulateWalkToNextHouse = async () => {
-    if (!user || !session) return;
+  const simulateWalk40m = async () => {
+    if (!session) return;
     setGpsMode('simulator');
     let lat = currentPos?.lat ?? user.area_center_lat ?? 24.5778;
     let lng = currentPos?.lng ?? user.area_center_lng ?? 90.3948;
@@ -313,33 +331,6 @@ export function FieldApp() {
     dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() - 28_000 };
     setDwellSeconds(28);
     formStartTimeRef.current = Date.now() - 22_000;
-  };
-
-  const simulateGoToOwnHome = () => {
-    if (!user || !session || !user.home_lat || !user.home_lng) return;
-    setGpsMode('simulator');
-    const lat = user.home_lat + 0.00004;
-    const lng = user.home_lng + 0.00003;
-    setCurrentPos({ lat, lng, accuracy: 10 });
-    dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() - 3_000 };
-    setDwellSeconds(3);
-  };
-
-  const simulateFakeGpsNoSteps = async () => {
-    if (!user || !session) return;
-    setGpsMode('simulator');
-    let lat = currentPos?.lat ?? user.area_center_lat ?? 24.5778;
-    let lng = currentPos?.lng ?? user.area_center_lng ?? 90.3948;
-    for (let i = 0; i < 3; i++) {
-      lat += 0.00022;
-      lng += 0.00018;
-      await recordLocationPoint(lat, lng, 12, 'simulated');
-    }
-    setMotionChecked(true);
-    setStepsCount(0);
-    dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() - 4_000 };
-    setDwellSeconds(4);
-    formStartTimeRef.current = Date.now() - 5_000;
   };
 
   const openCamera = async () => {
@@ -364,7 +355,7 @@ export function FieldApp() {
   };
 
   const captureFromCamera = () => {
-    if (!videoRef.current || !currentPos || !user) return;
+    if (!videoRef.current || !currentPos) return;
     const img = captureWatermarkedFrame(videoRef.current, {
       lat: currentPos.lat,
       lng: currentPos.lng,
@@ -379,7 +370,7 @@ export function FieldApp() {
   };
 
   const takeDemoHousePhoto = () => {
-    if (!currentPos || !user) return;
+    if (!currentPos) return;
     const img = generateDemoHouseProofPhoto(
       {
         lat: currentPos.lat,
@@ -403,7 +394,11 @@ export function FieldApp() {
 
   const handleSubmitBeneficiary = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !currentPos) return;
+    if (!session) {
+      setLastResult({ error: t('তথ্য দেওয়ার আগে "কাজ শুরু করুন" বাটনে চাপুন।', 'Tap "Start" before submitting entries.') });
+      return;
+    }
+    if (!currentPos) return;
     setSubmitting(true);
     setLastResult(null);
 
@@ -412,7 +407,7 @@ export function FieldApp() {
       : 20;
 
     const payload = {
-      session_id: session?.id || null,
+      session_id: session.id,
       worker_id: user.id,
       area_id: user.assigned_area_id,
       ward_no: selectedWard,
@@ -451,6 +446,7 @@ export function FieldApp() {
     if (simulateOffline || !navigator.onLine) {
       enqueueSubmission(payload);
       refreshQueueCount();
+      setEntriesInShift((c) => c + 1);
       setLastResult({ queued: true });
       setSubmitting(false);
       return;
@@ -458,6 +454,7 @@ export function FieldApp() {
 
     try {
       const res = await api.createBeneficiary(payload);
+      setEntriesInShift((c) => c + 1);
       setLastResult({ beneficiary: res.beneficiary });
       setForm({
         full_name: '',
@@ -489,71 +486,9 @@ export function FieldApp() {
     }
   };
 
-  if (!user) {
-    return (
-      <div className="max-w-md mx-auto px-4 pt-8 pb-12">
-        <div className="bracket-card p-6 space-y-5">
-          <div className="flex items-start justify-between">
-            <div>
-              <div className="font-geo text-[11px] uppercase tracking-widest text-[#E86A17]">
-                {t('ফিল্ড অ্যাক্সেস', 'FIELD ACCESS')}
-              </div>
-              <h2 className="text-2xl font-bold text-white mt-1">{t('ফিল্ড লগইন', 'Field Login')}</h2>
-            </div>
-            <span className="font-num text-xs text-white/40">[01]</span>
-          </div>
-
-          <div className="space-y-2.5 text-xs">
-            <input
-              value={loginPhone}
-              onChange={(e) => setLoginPhone(e.target.value)}
-              placeholder={t('মোবাইল নম্বর', 'Phone Number')}
-              className="w-full border border-white/15 bg-[#0A0A0A] px-3 py-2.5 text-sm text-white font-num focus:border-[#E86A17] focus:outline-none"
-            />
-            <input
-              type="password"
-              value={loginPin}
-              onChange={(e) => setLoginPin(e.target.value)}
-              placeholder={t('পিন', 'PIN')}
-              className="w-full border border-white/15 bg-[#0A0A0A] px-3 py-2.5 text-sm text-white font-num focus:border-[#E86A17] focus:outline-none"
-            />
-            {loginErr && <div className="text-xs text-[#E86A17]">{loginErr}</div>}
-            <button onClick={() => handleLogin()} className="w-full btn-white py-2.5 text-sm flex items-center justify-center gap-2">
-              {t('প্রবেশ করুন', 'Sign In')} <ArrowRight className="h-4 w-4" />
-            </button>
-          </div>
-
-          <div className="border-t border-white/10 pt-4 space-y-1.5">
-            <div className="text-[11px] text-white/45 font-geo uppercase tracking-wider">
-              {t('দ্রুত নির্বাচন', 'Quick Select')}
-            </div>
-            {demoWorkers.map((w) => {
-              const aObj = areas.find((a) => a.id === w.assigned_area_id);
-              return (
-                <button
-                  key={w.id}
-                  onClick={() => handleLogin(w.phone, w.pin || '1234')}
-                  className="w-full flex items-center justify-between border border-white/10 bg-[#0D0D0D] px-3 py-2 text-left hover:border-[#E86A17] transition"
-                >
-                  <div>
-                    <div className="text-xs font-semibold text-white">{w.name}</div>
-                    <div className="text-[11px] text-white/50">
-                      {areaName(aObj, w.area_name_bn, w.area_name_en)} · {wardLabel(w.assigned_ward_no)}
-                    </div>
-                  </div>
-                  <span className="font-num text-[11px] text-white/50">{w.phone}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="max-w-lg mx-auto px-3 pt-3 pb-16 space-y-3">
-      {/* Compact Worker Bar with Dynamic Area Ward Selector */}
+      {/* Worker Info + Area/Ward Bar */}
       <div className="hairline-card px-3 py-2.5 flex items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="text-sm font-bold text-white leading-tight truncate">{user.name}</div>
@@ -572,31 +507,19 @@ export function FieldApp() {
             </select>
           </div>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            onClick={() => {
-              const next = !simulateOffline;
-              setSimulateOffline(next);
-              if (!next) handleSyncOffline();
-            }}
-            className={`border px-2 py-1 text-[10px] font-geo flex items-center gap-1 ${
-              simulateOffline ? 'border-[#E86A17] text-[#E86A17]' : 'border-white/20 text-white/80'
-            }`}
-          >
-            {simulateOffline ? <WifiOff className="h-3 w-3" /> : <Wifi className="h-3 w-3" />}
-            {simulateOffline ? 'OFF' : 'ON'}
-          </button>
-          <button
-            onClick={() => {
-              setAutoWalking(false);
-              setUser(null);
-            }}
-            className="border border-white/15 p-1.5 text-white/70 hover:text-white"
-            aria-label={t('লগআউট', 'Logout')}
-          >
-            <LogOut className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        <button
+          onClick={() => {
+            const next = !simulateOffline;
+            setSimulateOffline(next);
+            if (!next) handleSyncOffline();
+          }}
+          className={`border px-2 py-1 text-[10px] font-geo flex items-center gap-1 shrink-0 ${
+            simulateOffline ? 'border-[#E86A17] text-[#E86A17]' : 'border-white/20 text-white/80'
+          }`}
+        >
+          {simulateOffline ? <WifiOff className="h-3 w-3" /> : <Wifi className="h-3 w-3" />}
+          {simulateOffline ? 'OFF' : 'ON'}
+        </button>
       </div>
 
       {queuedCount > 0 && (
@@ -610,150 +533,134 @@ export function FieldApp() {
         </div>
       )}
 
-      {/* Embedded HD Live Location Map */}
-      <FieldLiveMap
-        currentPos={currentPos}
-        trail={trail}
-        areaCenter={
-          user.area_center_lat && user.area_center_lng
-            ? { lat: user.area_center_lat, lng: user.area_center_lng }
-            : undefined
-        }
-        isTracking={Boolean(session)}
-      />
-
-      {/* Shift Control & Telemetry */}
-      <div className="bracket-card p-3 space-y-2.5">
+      {/* MAP-FREE Silent GPS Tracking & Distance Card */}
+      <div className="bracket-card p-3.5 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <div className="grid grid-cols-3 gap-3 flex-1 text-center">
+          <div className="flex items-center gap-2">
+            <Radio className={`h-4 w-4 ${session ? 'text-[#E86A17] animate-pulse' : 'text-white/35'}`} />
             <div>
-              <div className="text-[10px] text-white/45">{t('পাথওয়ে', 'Path')}</div>
-              <div className="font-num text-xs text-white">{formatDist(walkedMeters)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] text-white/45">{t('অবস্থান', 'Dwell')}</div>
-              <div className="font-num text-xs text-[#E86A17]">{dwellSeconds}s</div>
-            </div>
-            <div>
-              <div className="text-[10px] text-white/45">{t('পদক্ষেপ', 'Steps')}</div>
-              <div className="font-num text-xs text-white">{stepsCount}</div>
+              <div className="text-xs font-bold text-white">
+                {session ? t('লোকেশন ট্র্যাকিং চালু', 'Location Tracking Active') : t('ফিল্ড কাজ বন্ধ', 'Shift Not Started')}
+              </div>
+              <div className="text-[10px] text-white/50 font-num">
+                {session && currentPos
+                  ? `${t('GPS লক', 'GPS Lock')} · ±${Math.round(currentPos.accuracy)}m`
+                  : t('শুরু করলে দূরত্ব ও অবস্থান রেকর্ড হবে', 'Tap Start to track distance & GPS')}
+              </div>
             </div>
           </div>
 
           {!session ? (
-            <button onClick={handleStartShift} className="btn-white px-3.5 py-2 text-xs flex items-center gap-1 shrink-0">
-              <Play className="h-3.5 w-3.5" /> {t('শুরু', 'Start')}
+            <button onClick={handleStartShift} className="btn-white px-4 py-2 text-xs flex items-center gap-1.5 shrink-0">
+              <Play className="h-3.5 w-3.5" /> {t('শুরু করুন', 'Start')}
             </button>
           ) : (
             <button
-              onClick={handleEndShift}
-              className="border border-[#E86A17] text-[#E86A17] px-3 py-2 text-xs flex items-center gap-1 shrink-0 hover:bg-[#E86A17] hover:text-black"
+              onClick={handleFinishShift}
+              className="border border-[#E86A17] text-[#E86A17] px-3.5 py-2 text-xs flex items-center gap-1.5 shrink-0 hover:bg-[#E86A17] hover:text-black transition"
             >
-              <Square className="h-3 w-3" /> {t('শেষ', 'End')}
+              <Square className="h-3 w-3" /> {t('শেষ করুন', 'Finish')}
             </button>
           )}
+        </div>
+
+        {/* Clean 4-Cell Walk Distance / Time / Steps / Entries */}
+        <div className="grid grid-cols-4 border border-white/10 bg-[#0A0A0A] divide-x divide-white/10 text-center">
+          <div className="py-2 px-1">
+            <div className="text-[10px] text-white/45">{t('দূরত্ব', 'Distance')}</div>
+            <div className="font-num text-xs font-semibold text-[#E86A17] mt-0.5">{formatDist(walkedMeters)}</div>
+          </div>
+          <div className="py-2 px-1">
+            <div className="text-[10px] text-white/45">{t('সময়', 'Time')}</div>
+            <div className="font-num text-xs text-white mt-0.5">{formatDuration(shiftSeconds)}</div>
+          </div>
+          <div className="py-2 px-1">
+            <div className="text-[10px] text-white/45">{t('পদক্ষেপ', 'Steps')}</div>
+            <div className="font-num text-xs text-white mt-0.5">{stepsCount}</div>
+          </div>
+          <div className="py-2 px-1">
+            <div className="text-[10px] text-white/45">{t('এন্ট্রি', 'Entries')}</div>
+            <div className="font-num text-xs text-white mt-0.5">{entriesInShift}</div>
+          </div>
         </div>
 
         {gpsError && <div className="text-[11px] text-[#E86A17]">{gpsError}</div>}
 
-        <div className="flex items-center justify-between border-t border-white/10 pt-2 text-[11px]">
-          <div className="flex border border-white/15">
-            <button
-              type="button"
-              onClick={() => {
-                setAutoWalking(false);
-                setGpsMode('real');
-              }}
-              className={`px-2 py-0.5 ${gpsMode === 'real' ? 'bg-white text-black font-semibold' : 'text-white/60'}`}
-            >
-              GPS
-            </button>
-            <button
-              type="button"
-              onClick={() => setGpsMode('simulator')}
-              className={`px-2 py-0.5 ${gpsMode === 'simulator' ? 'bg-[#E86A17] text-black font-semibold' : 'text-white/60'}`}
-            >
-              {t('টেস্ট', 'Test')}
-            </button>
-          </div>
-
-          {session && (
-            <div className="flex flex-wrap items-center gap-1">
+        {session && (
+          <div className="flex items-center justify-between border-t border-white/10 pt-2 text-[10px]">
+            <div className="flex border border-white/15">
               <button
                 type="button"
-                onClick={simulateWalkToNextHouse}
+                onClick={() => setGpsMode('real')}
+                className={`px-2 py-0.5 ${gpsMode === 'real' ? 'bg-white text-black font-semibold' : 'text-white/60'}`}
+              >
+                GPS
+              </button>
+              <button
+                type="button"
+                onClick={() => setGpsMode('simulator')}
+                className={`px-2 py-0.5 ${gpsMode === 'simulator' ? 'bg-[#E86A17] text-black font-semibold' : 'text-white/60'}`}
+              >
+                {t('টেস্ট', 'Test')}
+              </button>
+            </div>
+            {gpsMode === 'simulator' && (
+              <button
+                type="button"
+                onClick={simulateWalk40m}
                 className="border border-white/20 px-2 py-0.5 text-white hover:border-[#E86A17]"
               >
                 +40m
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setGpsMode('simulator');
-                  setAutoWalking((v) => !v);
-                }}
-                className={`border px-2 py-0.5 ${autoWalking ? 'border-[#E86A17] text-[#E86A17]' : 'border-white/20 text-white'}`}
-              >
-                {autoWalking ? t('থামান', 'Stop') : t('অটো', 'Auto')}
-              </button>
-              <button
-                type="button"
-                onClick={simulateGoToOwnHome}
-                className="border border-white/15 px-2 py-0.5 text-white/65 hover:text-[#E86A17]"
-              >
-                {t('বাসা', 'Home')}
-              </button>
-              <button
-                type="button"
-                onClick={simulateFakeGpsNoSteps}
-                className="border border-white/15 px-2 py-0.5 text-white/65 hover:text-[#E86A17]"
-              >
-                {t('০-ধাপ', '0-Step')}
-              </button>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Shift Finish Summary */}
+      {finishedSummary && (
+        <div className="border border-white/25 bg-[#141414] p-3 text-xs space-y-1">
+          <div className="text-[#E86A17] font-semibold">{t('ফিল্ড কাজ সম্পন্ন', 'Shift Completed')}</div>
+          <div className="text-white font-num">
+            {t('মোট দূরত্ব', 'Distance')}: {formatDist(finishedSummary.distanceM)} · {t('সময়', 'Time')}:{' '}
+            {formatDuration(finishedSummary.durationSec)} · {t('এন্ট্রি', 'Entries')}: {finishedSummary.entries}
+          </div>
+        </div>
+      )}
 
       {lastResult && (
         <div className="border border-[#E86A17] bg-[#16110D] p-3 text-xs space-y-1">
           {lastResult.error && <div className="text-[#E86A17]">{lastResult.error}</div>}
           {lastResult.queued && <div className="text-white">{t('অফলাইন কিউতে সেভ হয়েছে।', 'Saved to offline queue.')}</div>}
           {lastResult.beneficiary && (
-            <>
-              <div className="flex items-center justify-between text-white font-semibold">
-                <span>
-                  {lastResult.beneficiary.full_name} — {t('সেভ হয়েছে', 'Saved')}
-                </span>
-                <span className="font-num text-[#E86A17]">
-                  {lastResult.beneficiary.trust_score}% · P{lastResult.beneficiary.priority_score}
-                </span>
-              </div>
-              {lastResult.beneficiary.fraud_flags.map((f, idx) => (
-                <div key={idx} className="text-[11px] text-[#E86A17]">
-                  — {lang === 'bn' ? f.title_bn : f.code}
-                </div>
-              ))}
-            </>
+            <div className="flex items-center justify-between text-white font-semibold">
+              <span>
+                {lastResult.beneficiary.full_name} — {t('সেভ হয়েছে', 'Saved')}
+              </span>
+              <span className="font-num text-[#E86A17]">P{lastResult.beneficiary.priority_score}</span>
+            </div>
           )}
         </div>
       )}
 
-      {/* Clean Minimal Form */}
+      {/* Data Entry Form (Enabled only after Start) */}
       <form
         onSubmit={handleSubmitBeneficiary}
         onFocus={() => {
           if (!formStartTimeRef.current) formStartTimeRef.current = Date.now();
         }}
-        className="hairline-card p-3.5 space-y-2.5 text-xs"
+        className={`hairline-card p-3.5 space-y-2.5 text-xs transition ${!session ? 'opacity-50' : ''}`}
       >
         <div className="flex items-center justify-between border-b border-white/10 pb-2">
-          <span className="text-xs font-semibold text-white">{t('তথ্য এন্ট্রি', 'Entry Form')}</span>
-          <span className="font-num text-[10px] text-[#E86A17]">[02]</span>
+          <span className="text-xs font-semibold text-white">{t('তথ্য এন্ট্রি', 'Data Entry')}</span>
+          <span className="font-num text-[10px] text-[#E86A17]">
+            {session ? t('সক্রিয়', 'READY') : t('আগে শুরু করুন', 'START FIRST')}
+          </span>
         </div>
 
         <input
           required
+          disabled={!session}
           value={form.full_name}
           onChange={(e) => setForm({ ...form, full_name: e.target.value })}
           placeholder={t('নাম *', 'Full Name *')}
@@ -761,6 +668,7 @@ export function FieldApp() {
         />
         <input
           required
+          disabled={!session}
           value={form.father_or_husband}
           onChange={(e) => setForm({ ...form, father_or_husband: e.target.value })}
           placeholder={t('পিতা / স্বামী *', 'Father / Husband *')}
@@ -770,24 +678,28 @@ export function FieldApp() {
         <div className="grid grid-cols-2 gap-2">
           <input
             required
+            disabled={!session}
             value={form.para_village}
             onChange={(e) => setForm({ ...form, para_village: e.target.value })}
             placeholder={t('গ্রাম / পাড়া *', 'Village / Para *')}
             className="border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white focus:border-[#E86A17] focus:outline-none"
           />
           <input
+            disabled={!session}
             value={form.holding_no}
             onChange={(e) => setForm({ ...form, holding_no: e.target.value })}
             placeholder={t('বাড়ি / হোল্ডিং', 'House / Holding')}
             className="border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white"
           />
           <input
+            disabled={!session}
             value={form.phone}
             onChange={(e) => setForm({ ...form, phone: e.target.value })}
             placeholder={t('মোবাইল (ঐচ্ছিক)', 'Phone (Optional)')}
             className="border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white font-num"
           />
           <input
+            disabled={!session}
             value={form.nid}
             onChange={(e) => setForm({ ...form, nid: e.target.value })}
             placeholder={t('NID (ঐচ্ছিক)', 'NID (Optional)')}
@@ -797,6 +709,7 @@ export function FieldApp() {
 
         <div className="grid grid-cols-2 gap-2">
           <select
+            disabled={!session}
             value={form.category}
             onChange={(e) => setForm({ ...form, category: e.target.value })}
             className="border border-white/15 bg-[#0A0A0A] px-2 py-2 text-white"
@@ -808,6 +721,7 @@ export function FieldApp() {
             ))}
           </select>
           <select
+            disabled={!session}
             value={form.house_type}
             onChange={(e) => setForm({ ...form, house_type: e.target.value })}
             className="border border-white/15 bg-[#0A0A0A] px-2 py-2 text-white"
@@ -819,6 +733,7 @@ export function FieldApp() {
             ))}
           </select>
           <select
+            disabled={!session}
             value={form.earner_status}
             onChange={(e) => setForm({ ...form, earner_status: e.target.value })}
             className="border border-white/15 bg-[#0A0A0A] px-2 py-2 text-white"
@@ -829,6 +744,7 @@ export function FieldApp() {
             <option value="regular">{t('নিয়মিত আয়', 'Regular')}</option>
           </select>
           <select
+            disabled={!session}
             value={form.land_status}
             onChange={(e) => setForm({ ...form, land_status: e.target.value })}
             className="border border-white/15 bg-[#0A0A0A] px-2 py-2 text-white"
@@ -842,6 +758,7 @@ export function FieldApp() {
         <div className="border-t border-white/10 pt-2.5 space-y-2">
           <div className="text-[11px] text-[#E86A17]">{t('সরকারি সহায়তা', 'Government Aid')}</div>
           <select
+            disabled={!session}
             value={form.govt_aid_status}
             onChange={(e) => setForm({ ...form, govt_aid_status: e.target.value as GovtAidStatus })}
             className="w-full border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white"
@@ -856,6 +773,7 @@ export function FieldApp() {
           {form.govt_aid_status !== 'never' && form.govt_aid_status !== 'unknown' && (
             <div className="space-y-1.5">
               <select
+                disabled={!session}
                 value={form.govt_aid_program}
                 onChange={(e) => setForm({ ...form, govt_aid_program: e.target.value })}
                 className="w-full border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white"
@@ -868,6 +786,7 @@ export function FieldApp() {
                 ))}
               </select>
               <input
+                disabled={!session}
                 value={form.govt_aid_detail}
                 onChange={(e) => setForm({ ...form, govt_aid_detail: e.target.value })}
                 placeholder={t('সংক্ষিপ্ত বিবরণ', 'Short details')}
@@ -911,6 +830,7 @@ export function FieldApp() {
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
+                  disabled={!session}
                   onClick={openCamera}
                   className="border border-white/20 py-2 text-white hover:border-[#E86A17] flex items-center justify-center gap-1.5"
                 >
@@ -918,6 +838,7 @@ export function FieldApp() {
                 </button>
                 <button
                   type="button"
+                  disabled={!session}
                   onClick={takeDemoHousePhoto}
                   className="border border-white/15 py-2 text-white/75 hover:border-white"
                 >
@@ -931,6 +852,7 @@ export function FieldApp() {
         <label className="flex items-center gap-2 text-[11px] text-white/75 pt-1 cursor-pointer">
           <input
             type="checkbox"
+            disabled={!session}
             checked={form.collector_declaration}
             onChange={(e) => setForm({ ...form, collector_declaration: e.target.checked })}
             className="accent-[#E86A17]"
@@ -940,7 +862,7 @@ export function FieldApp() {
 
         <button
           type="submit"
-          disabled={submitting || !currentPos}
+          disabled={submitting || !session || !currentPos}
           className="w-full btn-white py-2.5 text-sm flex items-center justify-center gap-2"
         >
           {submitting ? t('সেভ হচ্ছে...', 'Saving...') : t('সাবমিট', 'Submit')} <ArrowRight className="h-4 w-4" />

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:latlong2/latlong.dart';
@@ -11,22 +10,27 @@ import '../api_service.dart';
 import '../i18n.dart';
 import '../models.dart';
 import '../theme.dart';
-import '../widgets/hd_map.dart';
 
+/// Normal User / Field Collector Screen
+/// Strictly NO MAP shown — requests location on Start, measures walked distance & GPS silently
+/// until Finish, and streams live movement directly to Admin Map!
 class FieldScreen extends StatefulWidget {
   final LangController lang;
-  const FieldScreen({super.key, required this.lang});
+  final WorkerModel user;
+  final SessionModel? initialSession;
+
+  const FieldScreen({
+    super.key,
+    required this.lang,
+    required this.user,
+    this.initialSession,
+  });
 
   @override
   State<FieldScreen> createState() => _FieldScreenState();
 }
 
 class _FieldScreenState extends State<FieldScreen> {
-  final MapController _mapController = MapController();
-  final _phoneCtrl = TextEditingController(text: '01711000001');
-  final _pinCtrl = TextEditingController(text: '1234');
-
-  // Form controllers
   final _nameCtrl = TextEditingController();
   final _fatherCtrl = TextEditingController();
   final _paraCtrl = TextEditingController();
@@ -36,18 +40,17 @@ class _FieldScreenState extends State<FieldScreen> {
   final _aidDetailCtrl = TextEditingController();
 
   List<AreaModel> _areas = [];
-  List<WorkerModel> _demoWorkers = [];
-  WorkerModel? _user;
   SessionModel? _session;
   int _selectedWard = 1;
 
   bool _simMode = false;
   LatLng? _currentPos;
   double _accuracy = 10;
-  final List<LatLng> _trail = [];
   double _walkedMeters = 0;
+  int _shiftSeconds = 0;
   int _dwellSeconds = 0;
   int _steps = 0;
+  int _entriesInShift = 0;
   bool _motionChecked = false;
   int _queueCount = 0;
 
@@ -65,11 +68,12 @@ class _FieldScreenState extends State<FieldScreen> {
 
   bool _submitting = false;
   String? _statusMsg;
-  String? _loginErr;
+  String? _finishSummary;
 
   StreamSubscription<Position>? _gpsSub;
   StreamSubscription<AccelerometerEvent>? _accelSub;
-  Timer? _dwellTimer;
+  Timer? _tickTimer;
+  DateTime? _shiftStartedAt;
   LatLng? _dwellAnchor;
   DateTime? _dwellArrivedAt;
   DateTime _lastStepAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -77,63 +81,61 @@ class _FieldScreenState extends State<FieldScreen> {
   @override
   void initState() {
     super.initState();
+    _session = widget.initialSession;
+    _selectedWard = widget.user.assignedWardNo;
+    final lat = widget.user.lastLat ?? widget.user.areaCenterLat ?? 24.5778;
+    final lng = widget.user.lastLng ?? widget.user.areaCenterLng ?? 90.3948;
+    _currentPos = LatLng(lat, lng);
+    _walkedMeters = widget.initialSession?.totalDistanceM ?? 0;
+    _entriesInShift = widget.initialSession?.submissionsCount ?? 0;
     _bootstrap();
+    if (_session != null) {
+      _shiftStartedAt = DateTime.now();
+      _startSensors();
+    }
   }
 
   @override
   void dispose() {
     _gpsSub?.cancel();
     _accelSub?.cancel();
-    _dwellTimer?.cancel();
+    _tickTimer?.cancel();
     super.dispose();
   }
 
   Future<void> _bootstrap() async {
     try {
       final areas = await ApiService.getAreas();
-      final workers = await ApiService.getWorkers();
       final q = await ApiService.getQueueCount();
       if (!mounted) return;
       setState(() {
         _areas = areas;
-        _demoWorkers = workers;
         _queueCount = q;
       });
     } catch (_) {}
   }
 
   AreaModel? get _assignedArea {
-    if (_user == null) return null;
     for (final a in _areas) {
-      if (a.id == _user!.assignedAreaId) return a;
+      if (a.id == widget.user.assignedAreaId) return a;
     }
     return null;
   }
 
-  Future<void> _login([String? phone, String? pin]) async {
-    setState(() => _loginErr = null);
-    try {
-      final res = await ApiService.login(phone ?? _phoneCtrl.text, pin ?? _pinCtrl.text);
-      final lat = res.user.lastLat ?? res.user.areaCenterLat ?? 24.5778;
-      final lng = res.user.lastLng ?? res.user.areaCenterLng ?? 90.3948;
-      setState(() {
-        _user = res.user;
-        _session = res.activeSession;
-        _selectedWard = res.user.assignedWardNo;
-        _currentPos = LatLng(lat, lng);
-        _trail
-          ..clear()
-          ..add(LatLng(lat, lng));
-      });
-      if (_session != null) _startSensors();
-    } catch (e) {
-      setState(() => _loginErr = e.toString().replaceFirst('Exception: ', ''));
-    }
+  String _fmtTime(int sec) {
+    final h = sec ~/ 3600;
+    final m = (sec % 3600) ~/ 60;
+    final s = sec % 60;
+    String p(int n) => n.toString().padLeft(2, '0');
+    return h > 0 ? '${p(h)}:${p(m)}:${p(s)}' : '${p(m)}:${p(s)}';
   }
 
   Future<void> _startShift() async {
-    if (_user == null) return;
-    LatLng pos = _currentPos ?? LatLng(_user!.areaCenterLat ?? 24.5778, _user!.areaCenterLng ?? 90.3948);
+    setState(() {
+      _finishSummary = null;
+      _statusMsg = null;
+    });
+    LatLng pos = _currentPos ?? LatLng(widget.user.areaCenterLat ?? 24.5778, widget.user.areaCenterLng ?? 90.3948);
 
     if (!_simMode) {
       try {
@@ -148,8 +150,8 @@ class _FieldScreenState extends State<FieldScreen> {
     }
 
     final ses = await ApiService.startSession(
-      workerId: _user!.id,
-      areaId: _user!.assignedAreaId,
+      workerId: widget.user.id,
+      areaId: widget.user.assignedAreaId,
       wardNo: _selectedWard,
       lat: pos.latitude,
       lng: pos.longitude,
@@ -160,12 +162,12 @@ class _FieldScreenState extends State<FieldScreen> {
     setState(() {
       _session = ses;
       _currentPos = pos;
-      _trail
-        ..clear()
-        ..add(pos);
       _walkedMeters = 0;
+      _shiftSeconds = 0;
       _dwellSeconds = 0;
       _steps = 0;
+      _entriesInShift = 0;
+      _shiftStartedAt = DateTime.now();
       _dwellAnchor = pos;
       _dwellArrivedAt = DateTime.now();
     });
@@ -175,12 +177,14 @@ class _FieldScreenState extends State<FieldScreen> {
   void _startSensors() {
     _gpsSub?.cancel();
     _accelSub?.cancel();
-    _dwellTimer?.cancel();
+    _tickTimer?.cancel();
 
-    _dwellTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_dwellArrivedAt != null && mounted) {
-        setState(() => _dwellSeconds = DateTime.now().difference(_dwellArrivedAt!).inSeconds);
-      }
+    _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() {
+        if (_shiftStartedAt != null) _shiftSeconds = DateTime.now().difference(_shiftStartedAt!).inSeconds;
+        if (_dwellArrivedAt != null) _dwellSeconds = DateTime.now().difference(_dwellArrivedAt!).inSeconds;
+      });
     });
 
     if (!_simMode) {
@@ -202,17 +206,25 @@ class _FieldScreenState extends State<FieldScreen> {
     }
   }
 
-  Future<void> _endShift() async {
+  Future<void> _finishShift() async {
     if (_session == null) return;
     _gpsSub?.cancel();
     _accelSub?.cancel();
-    _dwellTimer?.cancel();
+    _tickTimer?.cancel();
     await ApiService.endSession(_session!.id);
-    if (mounted) setState(() => _session = null);
+    final l = widget.lang;
+    if (mounted) {
+      setState(() {
+        _finishSummary =
+            '${l.t('সম্পন্ন', 'Completed')} · ${l.formatDist(_walkedMeters)} · ${_fmtTime(_shiftSeconds)} · $_entriesInShift ${l.t('এন্ট্রি', 'entries')}';
+        _session = null;
+        _shiftStartedAt = null;
+      });
+    }
   }
 
   Future<void> _recordPoint(LatLng next, double acc, String source) async {
-    if (_user == null || _session == null) return;
+    if (_session == null) return;
     double delta = 0;
     if (_currentPos != null) {
       delta = const Distance().as(LengthUnit.Meter, _currentPos!, next);
@@ -227,14 +239,12 @@ class _FieldScreenState extends State<FieldScreen> {
     setState(() {
       _currentPos = next;
       _accuracy = acc;
-      _trail.add(next);
       _walkedMeters += delta;
     });
-    _mapController.move(next, _mapController.camera.zoom);
 
     final pt = {
       'session_id': _session!.id,
-      'worker_id': _user!.id,
+      'worker_id': widget.user.id,
       'lat': next.latitude,
       'lng': next.longitude,
       'accuracy': acc,
@@ -284,7 +294,11 @@ class _FieldScreenState extends State<FieldScreen> {
   }
 
   Future<void> _submit() async {
-    if (_user == null || _currentPos == null) return;
+    if (_session == null) {
+      setState(() => _statusMsg = widget.lang.t('আগে "শুরু করুন" বাটনে চাপুন', 'Tap "Start" first'));
+      return;
+    }
+    if (_currentPos == null) return;
     if (_nameCtrl.text.trim().isEmpty || _fatherCtrl.text.trim().isEmpty || _paraCtrl.text.trim().isEmpty) {
       setState(() => _statusMsg = widget.lang.t('নাম, পিতা/স্বামী ও পাড়া দিন', 'Enter name, father/husband & village'));
       return;
@@ -298,9 +312,9 @@ class _FieldScreenState extends State<FieldScreen> {
     final fillSec = _formStartedAt != null ? max(1, DateTime.now().difference(_formStartedAt!).inSeconds) : 20;
 
     final payload = {
-      'session_id': _session?.id,
-      'worker_id': _user!.id,
-      'area_id': _user!.assignedAreaId,
+      'session_id': _session!.id,
+      'worker_id': widget.user.id,
+      'area_id': widget.user.assignedAreaId,
       'ward_no': _selectedWard,
       'full_name': _nameCtrl.text.trim(),
       'father_or_husband': _fatherCtrl.text.trim(),
@@ -333,7 +347,8 @@ class _FieldScreenState extends State<FieldScreen> {
     try {
       final created = await ApiService.createBeneficiary(payload);
       setState(() {
-        _statusMsg = '${created.fullName} — ${widget.lang.t('সেভ হয়েছে', 'Saved')} (${created.trustScore}% · P${created.priorityScore})';
+        _entriesInShift++;
+        _statusMsg = '${created.fullName} — ${widget.lang.t('সেভ হয়েছে', 'Saved')} (P${created.priorityScore})';
         _nameCtrl.clear();
         _fatherCtrl.clear();
         _holdingCtrl.clear();
@@ -349,6 +364,7 @@ class _FieldScreenState extends State<FieldScreen> {
       await ApiService.enqueueSubmission(payload);
       final q = await ApiService.getQueueCount();
       setState(() {
+        _entriesInShift++;
         _queueCount = q;
         _statusMsg = widget.lang.t('অফলাইন কিউতে সেভ হয়েছে', 'Saved to offline queue');
       });
@@ -360,69 +376,15 @@ class _FieldScreenState extends State<FieldScreen> {
   @override
   Widget build(BuildContext context) {
     final l = widget.lang;
-
-    if (_user == null) {
-      return Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: BracketCard(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(l.t('ফিল্ড অ্যাক্সেস', 'FIELD ACCESS'), style: AppTheme.geo(11, color: AppColors.signal)),
-                const SizedBox(height: 4),
-                Text(l.t('ফিল্ড লগইন', 'Field Login'), style: AppTheme.bn(22, weight: FontWeight.w700)),
-                const SizedBox(height: 16),
-                TextField(controller: _phoneCtrl, decoration: InputDecoration(hintText: l.t('মোবাইল', 'Phone'))),
-                const SizedBox(height: 10),
-                TextField(controller: _pinCtrl, obscureText: true, decoration: InputDecoration(hintText: l.t('পিন', 'PIN'))),
-                if (_loginErr != null) ...[
-                  const SizedBox(height: 8),
-                  Text(_loginErr!, style: AppTheme.bn(12, color: AppColors.signal)),
-                ],
-                const SizedBox(height: 14),
-                ElevatedButton.icon(
-                  onPressed: () => _login(),
-                  icon: const Icon(Icons.arrow_forward, size: 16),
-                  iconAlignment: IconAlignment.end,
-                  label: Text(l.t('প্রবেশ করুন', 'Sign In')),
-                ),
-                if (_demoWorkers.isNotEmpty) ...[
-                  const Divider(color: AppColors.hairline, height: 26),
-                  ..._demoWorkers.map(
-                    (w) => InkWell(
-                      onTap: () => _login(w.phone, w.pin),
-                      child: Container(
-                        margin: const EdgeInsets.only(bottom: 6),
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(color: AppColors.obsidian, border: Border.all(color: AppColors.hairline)),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(w.name, style: AppTheme.bn(12, weight: FontWeight.w600)),
-                            Text(w.phone, style: AppTheme.geo(11, color: AppColors.muted)),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
     final wardCount = _assignedArea?.wards ?? 9;
+    final active = _session != null;
 
     return ListView(
       padding: const EdgeInsets.all(10),
       children: [
-        // Worker bar + Dynamic Ward Picker
+        // Worker Header + Ward Picker
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
           decoration: BoxDecoration(color: AppColors.carbon, border: Border.all(color: AppColors.hairline)),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -431,37 +393,29 @@ class _FieldScreenState extends State<FieldScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(_user!.name, style: AppTheme.bn(14, weight: FontWeight.w700)),
-                    Row(
-                      children: [
-                        Text(
-                          l.areaName(_assignedArea, fallbackBn: _user!.areaNameBn, fallbackEn: _user!.areaNameEn),
-                          style: AppTheme.bn(11, color: AppColors.signal),
-                        ),
-                        const SizedBox(width: 8),
-                        DropdownButton<int>(
-                          value: _selectedWard.clamp(1, wardCount),
-                          isDense: true,
-                          dropdownColor: AppColors.carbon,
-                          underline: const SizedBox.shrink(),
-                          style: AppTheme.bn(11, color: AppColors.white),
-                          items: List.generate(wardCount, (i) => DropdownMenuItem(value: i + 1, child: Text(l.wardLabel(i + 1)))),
-                          onChanged: (v) {
-                            if (v != null) setState(() => _selectedWard = v);
-                          },
-                        ),
-                      ],
+                    Text(widget.user.name, style: AppTheme.bn(14, weight: FontWeight.w700)),
+                    Text(
+                      l.areaName(_assignedArea, fallbackBn: widget.user.areaNameBn, fallbackEn: widget.user.areaNameEn),
+                      style: AppTheme.bn(11, color: AppColors.signal),
                     ),
                   ],
                 ),
               ),
-              IconButton(
-                onPressed: () {
-                  _gpsSub?.cancel();
-                  _accelSub?.cancel();
-                  setState(() => _user = null);
-                },
-                icon: const Icon(Icons.logout, size: 18, color: AppColors.muted),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(color: AppColors.obsidian, border: Border.all(color: AppColors.hairline)),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<int>(
+                    value: _selectedWard.clamp(1, wardCount),
+                    isDense: true,
+                    dropdownColor: AppColors.carbon,
+                    style: AppTheme.bn(11, color: AppColors.white),
+                    items: List.generate(wardCount, (i) => DropdownMenuItem(value: i + 1, child: Text(l.wardLabel(i + 1)))),
+                    onChanged: (v) {
+                      if (v != null) setState(() => _selectedWard = v);
+                    },
+                  ),
+                ),
               ),
             ],
           ),
@@ -489,45 +443,72 @@ class _FieldScreenState extends State<FieldScreen> {
           ),
         ],
 
-        const SizedBox(height: 8),
-        SizedBox(
-          height: 230,
-          child: HdTrishalMap(
-            lang: l,
-            controller: _mapController,
-            initialCenter: _currentPos ?? const LatLng(24.5778, 90.3948),
-            initialZoom: 18,
-            pathway: _trail,
-            currentPosition: _currentPos,
-            currentAccuracy: _accuracy,
-            isTracking: _session != null,
-          ),
-        ),
-
+        // MAP-FREE Silent GPS Tracking & Distance Card
         const SizedBox(height: 8),
         BracketCard(
           child: Column(
             children: [
               Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Expanded(child: _miniStat(l.t('পাথওয়ে', 'Path'), l.formatDist(_walkedMeters))),
-                  Expanded(child: _miniStat(l.t('অবস্থান', 'Dwell'), '${_dwellSeconds}s', highlight: true)),
-                  Expanded(child: _miniStat(l.t('পদক্ষেপ', 'Steps'), '$_steps')),
-                  const SizedBox(width: 6),
-                  _session == null
-                      ? ElevatedButton(onPressed: _startShift, child: Text(l.t('শুরু', 'Start')))
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              width: 7,
+                              height: 7,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: active ? AppColors.signal : AppColors.muted,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              active ? l.t('লোকেশন ট্র্যাকিং চালু', 'Tracking Active') : l.t('ফিল্ড কাজ বন্ধ', 'Shift Idle'),
+                              style: AppTheme.bn(12, weight: FontWeight.w700),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          active
+                              ? '${l.t('GPS লক', 'GPS Lock')} · ±${_accuracy.round()}m'
+                              : l.t('শুরু করলে দূরত্ব ও অবস্থান রেকর্ড হবে', 'Start to record distance & GPS'),
+                          style: AppTheme.geo(10, color: AppColors.muted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  !active
+                      ? ElevatedButton(onPressed: _startShift, child: Text(l.t('শুরু করুন', 'Start')))
                       : OutlinedButton(
                           style: OutlinedButton.styleFrom(
                             foregroundColor: AppColors.signal,
                             side: const BorderSide(color: AppColors.signal),
                           ),
-                          onPressed: _endShift,
-                          child: Text(l.t('শেষ', 'End')),
+                          onPressed: _finishShift,
+                          child: Text(l.t('শেষ করুন', 'Finish')),
                         ),
                 ],
               ),
-              if (_session != null) ...[
-                const Divider(color: AppColors.hairline, height: 16),
+              const SizedBox(height: 10),
+              Container(
+                decoration: BoxDecoration(color: AppColors.obsidian, border: Border.all(color: AppColors.hairline)),
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Row(
+                  children: [
+                    Expanded(child: _miniStat(l.t('দূরত্ব', 'Distance'), l.formatDist(_walkedMeters), highlight: true)),
+                    Expanded(child: _miniStat(l.t('সময়', 'Time'), _fmtTime(_shiftSeconds))),
+                    Expanded(child: _miniStat(l.t('পদক্ষেপ', 'Steps'), '$_steps')),
+                    Expanded(child: _miniStat(l.t('এন্ট্রি', 'Entries'), '$_entriesInShift')),
+                  ],
+                ),
+              ),
+              if (active) ...[
+                const SizedBox(height: 8),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
@@ -537,13 +518,22 @@ class _FieldScreenState extends State<FieldScreen> {
                         _pillBtn(l.t('টেস্ট', 'Test'), _simMode, () => setState(() => _simMode = true)),
                       ],
                     ),
-                    OutlinedButton(onPressed: _simulateWalk40m, child: const Text('+40m', style: TextStyle(fontSize: 11))),
+                    if (_simMode) OutlinedButton(onPressed: _simulateWalk40m, child: const Text('+40m', style: TextStyle(fontSize: 11))),
                   ],
                 ),
               ],
             ],
           ),
         ),
+
+        if (_finishSummary != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(color: AppColors.graphite, border: Border.all(color: AppColors.borderStrong)),
+            child: Text(_finishSummary!, style: AppTheme.bn(12, color: AppColors.signal)),
+          ),
+        ],
 
         if (_statusMsg != null) ...[
           const SizedBox(height: 8),
@@ -554,105 +544,112 @@ class _FieldScreenState extends State<FieldScreen> {
           ),
         ],
 
+        // Data Entry Form
         const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(color: AppColors.carbon, border: Border.all(color: AppColors.hairline)),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Opacity(
+          opacity: active ? 1 : 0.5,
+          child: IgnorePointer(
+            ignoring: !active,
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(color: AppColors.carbon, border: Border.all(color: AppColors.hairline)),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text(l.t('তথ্য এন্ট্রি', 'Entry Form'), style: AppTheme.bn(13, weight: FontWeight.w700)),
-                  Text('[02]', style: AppTheme.geo(10, color: AppColors.signal)),
-                ],
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _nameCtrl,
-                onTap: () => _formStartedAt ??= DateTime.now(),
-                decoration: InputDecoration(hintText: l.t('নাম *', 'Full Name *')),
-              ),
-              const SizedBox(height: 8),
-              TextField(controller: _fatherCtrl, decoration: InputDecoration(hintText: l.t('পিতা / স্বামী *', 'Father / Husband *'))),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(child: TextField(controller: _paraCtrl, decoration: InputDecoration(hintText: l.t('গ্রাম / পাড়া *', 'Village *')))),
-                  const SizedBox(width: 8),
-                  Expanded(child: TextField(controller: _holdingCtrl, decoration: InputDecoration(hintText: l.t('বাড়ি নং', 'Holding')))),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(child: TextField(controller: _benPhoneCtrl, decoration: InputDecoration(hintText: l.t('মোবাইল (ঐচ্ছিক)', 'Phone (Opt)')))),
-                  const SizedBox(width: 8),
-                  Expanded(child: TextField(controller: _nidCtrl, decoration: InputDecoration(hintText: l.t('NID (ঐচ্ছিক)', 'NID (Opt)')))),
-                ],
-              ),
-              const SizedBox(height: 8),
-              _formDropdown(
-                _category,
-                const ['বিধবা', 'বয়স্ক ও অসহায়', 'প্রতিবন্ধী', 'দিনমজুর', 'অতি দরিদ্র'],
-                (v) => setState(() => _category = v),
-              ),
-              const SizedBox(height: 8),
-              _formDropdown(
-                _houseType,
-                const ['ঝুপড়ি / ভাঙা ঘর', 'জীর্ণ কাঁচা ঘর', 'কাঁচা ঘর', 'আধাপাকা ঘর', 'পাকা ঘর'],
-                (v) => setState(() => _houseType = v),
-              ),
-              const SizedBox(height: 8),
-              Text(l.t('সরকারি সহায়তা', 'Government Aid'), style: AppTheme.bn(11, color: AppColors.signal)),
-              const SizedBox(height: 4),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                decoration: BoxDecoration(color: AppColors.obsidian, border: Border.all(color: AppColors.hairline)),
-                child: DropdownButtonHideUnderline(
-                  child: DropdownButton<String>(
-                    value: _govtAidStatus,
-                    isExpanded: true,
-                    dropdownColor: AppColors.carbon,
-                    items: [
-                      DropdownMenuItem(value: 'never', child: Text(l.t('কখনো পাননি', 'Never received'))),
-                      DropdownMenuItem(value: 'transferred', child: Text(l.t('আগে পেতেন · ট্রান্সফার/বাদ', 'Transferred / Dropped'))),
-                      DropdownMenuItem(value: 'stopped', child: Text(l.t('আগে পেতেন · বন্ধ', 'Stopped'))),
-                      DropdownMenuItem(value: 'receiving', child: Text(l.t('বর্তমানে পাচ্ছেন', 'Receiving'))),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(l.t('তথ্য এন্ট্রি', 'Data Entry'), style: AppTheme.bn(13, weight: FontWeight.w700)),
+                      Text(active ? 'READY' : 'START FIRST', style: AppTheme.geo(10, color: AppColors.signal)),
                     ],
-                    onChanged: (v) {
-                      if (v != null) setState(() => _govtAidStatus = v);
-                    },
                   ),
-                ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _nameCtrl,
+                    onTap: () => _formStartedAt ??= DateTime.now(),
+                    decoration: InputDecoration(hintText: l.t('নাম *', 'Full Name *')),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(controller: _fatherCtrl, decoration: InputDecoration(hintText: l.t('পিতা / স্বামী *', 'Father / Husband *'))),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(child: TextField(controller: _paraCtrl, decoration: InputDecoration(hintText: l.t('গ্রাম / পাড়া *', 'Village *')))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextField(controller: _holdingCtrl, decoration: InputDecoration(hintText: l.t('বাড়ি নং', 'Holding')))),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(child: TextField(controller: _benPhoneCtrl, decoration: InputDecoration(hintText: l.t('মোবাইল (ঐচ্ছিক)', 'Phone (Opt)')))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextField(controller: _nidCtrl, decoration: InputDecoration(hintText: l.t('NID (ঐচ্ছিক)', 'NID (Opt)')))),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  _formDropdown(
+                    _category,
+                    const ['বিধবা', 'বয়স্ক ও অসহায়', 'প্রতিবন্ধী', 'দিনমজুর', 'অতি দরিদ্র'],
+                    (v) => setState(() => _category = v),
+                  ),
+                  const SizedBox(height: 8),
+                  _formDropdown(
+                    _houseType,
+                    const ['ঝুপড়ি / ভাঙা ঘর', 'জীর্ণ কাঁচা ঘর', 'কাঁচা ঘর', 'আধাপাকা ঘর', 'পাকা ঘর'],
+                    (v) => setState(() => _houseType = v),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(l.t('সরকারি সহায়তা', 'Government Aid'), style: AppTheme.bn(11, color: AppColors.signal)),
+                  const SizedBox(height: 4),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: BoxDecoration(color: AppColors.obsidian, border: Border.all(color: AppColors.hairline)),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        value: _govtAidStatus,
+                        isExpanded: true,
+                        dropdownColor: AppColors.carbon,
+                        items: [
+                          DropdownMenuItem(value: 'never', child: Text(l.t('কখনো পাননি', 'Never received'))),
+                          DropdownMenuItem(value: 'transferred', child: Text(l.t('আগে পেতেন · ট্রান্সফার/বাদ', 'Transferred / Dropped'))),
+                          DropdownMenuItem(value: 'stopped', child: Text(l.t('আগে পেতেন · বন্ধ', 'Stopped'))),
+                          DropdownMenuItem(value: 'receiving', child: Text(l.t('বর্তমানে পাচ্ছেন', 'Receiving'))),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) setState(() => _govtAidStatus = v);
+                        },
+                      ),
+                    ),
+                  ),
+                  if (_govtAidStatus != 'never') ...[
+                    const SizedBox(height: 8),
+                    TextField(controller: _aidDetailCtrl, decoration: InputDecoration(hintText: l.t('বিবরণ', 'Details'))),
+                  ],
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: _captureHousePhoto,
+                    icon: const Icon(Icons.camera_alt_outlined, size: 16, color: AppColors.signal),
+                    label: Text(_photoBase64 != null ? l.t('ছবি যুক্ত হয়েছে ✓', 'Photo Captured ✓') : l.t('লাইভ ক্যামেরা ছবি', 'Live Camera Photo')),
+                  ),
+                  CheckboxListTile(
+                    value: _declaration,
+                    onChanged: (v) => setState(() => _declaration = v ?? true),
+                    activeColor: AppColors.signal,
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: Text(l.t('সরেজমিনে উপস্থিত ও নিরপেক্ষ', 'Visited on-site & impartial'), style: AppTheme.bn(11)),
+                  ),
+                  const SizedBox(height: 6),
+                  ElevatedButton.icon(
+                    onPressed: _submitting ? null : _submit,
+                    icon: const Icon(Icons.arrow_forward, size: 16),
+                    iconAlignment: IconAlignment.end,
+                    label: Text(_submitting ? l.t('সেভ হচ্ছে...', 'Saving...') : l.t('সাবমিট', 'Submit')),
+                  ),
+                ],
               ),
-              if (_govtAidStatus != 'never') ...[
-                const SizedBox(height: 8),
-                TextField(controller: _aidDetailCtrl, decoration: InputDecoration(hintText: l.t('বিবরণ', 'Details'))),
-              ],
-              const SizedBox(height: 10),
-              OutlinedButton.icon(
-                onPressed: _captureHousePhoto,
-                icon: const Icon(Icons.camera_alt_outlined, size: 16, color: AppColors.signal),
-                label: Text(_photoBase64 != null ? l.t('ছবি যুক্ত হয়েছে ✓', 'Photo Captured ✓') : l.t('লাইভ ক্যামেরা ছবি', 'Live Camera Photo')),
-              ),
-              CheckboxListTile(
-                value: _declaration,
-                onChanged: (v) => setState(() => _declaration = v ?? true),
-                activeColor: AppColors.signal,
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: Text(l.t('সরেজমিনে উপস্থিত ও নিরপেক্ষ', 'Visited on-site & impartial'), style: AppTheme.bn(11)),
-              ),
-              const SizedBox(height: 6),
-              ElevatedButton.icon(
-                onPressed: _submitting ? null : _submit,
-                icon: const Icon(Icons.arrow_forward, size: 16),
-                iconAlignment: IconAlignment.end,
-                label: Text(_submitting ? l.t('সেভ হচ্ছে...', 'Saving...') : l.t('সাবমিট', 'Submit')),
-              ),
-            ],
+            ),
           ),
         ),
       ],

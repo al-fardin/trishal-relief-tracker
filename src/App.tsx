@@ -1,20 +1,55 @@
+import { LogOut } from 'lucide-react';
 import { useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
+import { AuthGate } from './components/AuthGate';
 import { FieldApp } from './components/FieldApp';
 import { useLang } from './lib/i18n';
+import type { FieldSession, Worker } from './types';
 
-type AppMode = 'admin' | 'field' | 'split';
+const AUTH_STORAGE_KEY = 'trishal_auth_session_v1';
 
-function getInitialMode(): AppMode {
-  const params = new URLSearchParams(window.location.search);
-  const m = params.get('mode');
-  if (m === 'field' || m === 'admin' || m === 'split') return m;
-  return 'admin';
+interface StoredAuth {
+  user: Worker;
+  token: string;
+}
+
+function loadStoredAuth(): StoredAuth | null {
+  try {
+    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed?.user?.id && parsed?.user?.role) return parsed as StoredAuth;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export function App() {
-  const [mode, setMode] = useState<AppMode>(getInitialMode);
   const { lang, setLang, t } = useLang();
+  const [auth, setAuth] = useState<StoredAuth | null>(loadStoredAuth);
+  const [initialSession, setInitialSession] = useState<FieldSession | null>(null);
+
+  const handleAuthenticated = (user: Worker, activeSession: FieldSession | null, token: string) => {
+    const payload: StoredAuth = { user, token };
+    setAuth(payload);
+    setInitialSession(activeSession);
+    try {
+      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleLogout = () => {
+    setAuth(null);
+    setInitialSession(null);
+    try {
+      localStorage.removeItem(AUTH_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#0A0A0A] text-[#F2F2F2] flex flex-col">
@@ -34,44 +69,14 @@ export function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
-            <nav className="flex items-center gap-3 sm:gap-4 text-xs">
-              <button
-                onClick={() => setMode('admin')}
-                className={`transition ${
-                  mode === 'admin'
-                    ? 'text-white underline underline-offset-4 decoration-[#E86A17]'
-                    : 'text-white/55 hover:text-white'
-                }`}
-              >
-                {mode === 'admin' ? '▸ ' : ''}
-                {t('অ্যাডমিন', 'Admin')}
-              </button>
-              <button
-                onClick={() => setMode('field')}
-                className={`transition ${
-                  mode === 'field'
-                    ? 'text-white underline underline-offset-4 decoration-[#E86A17]'
-                    : 'text-white/55 hover:text-white'
-                }`}
-              >
-                {mode === 'field' ? '▸ ' : ''}
-                {t('ফিল্ড', 'Field')}
-              </button>
-              <button
-                onClick={() => setMode('split')}
-                className={`hidden xl:inline-block transition ${
-                  mode === 'split'
-                    ? 'text-white underline underline-offset-4 decoration-[#E86A17]'
-                    : 'text-white/55 hover:text-white'
-                }`}
-              >
-                {mode === 'split' ? '▸ ' : ''}
-                {t('স্প্লিট', 'Split')}
-              </button>
-            </nav>
+          <div className="flex items-center gap-2.5 shrink-0">
+            {auth && (
+              <span className="hidden sm:inline-block border border-white/15 px-2 py-0.5 text-[10px] text-[#E86A17]">
+                {auth.user.role === 'admin' ? t('অ্যাডমিন', 'ADMIN') : t('কর্মী', 'WORKER')} · {auth.user.name}
+              </span>
+            )}
 
-            {/* Crisp BN / EN Toggle */}
+            {/* BN | EN Toggle */}
             <div className="flex border border-white/20 text-[10px] font-geo">
               <button
                 type="button"
@@ -92,22 +97,28 @@ export function App() {
                 EN
               </button>
             </div>
+
+            {auth && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                title={t('লগআউট', 'Logout')}
+                className="border border-white/20 p-1.5 text-white/75 hover:border-[#E86A17] hover:text-white"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </header>
 
       <main className="flex-1">
-        {mode === 'admin' && <AdminDashboard />}
-        {mode === 'field' && <FieldApp />}
-        {mode === 'split' && (
-          <div className="grid grid-cols-12 divide-x divide-white/15">
-            <div className="col-span-4 max-h-[calc(100vh-48px)] overflow-y-auto bg-[#0A0A0A]">
-              <FieldApp />
-            </div>
-            <div className="col-span-8 max-h-[calc(100vh-48px)] overflow-y-auto">
-              <AdminDashboard />
-            </div>
-          </div>
+        {!auth ? (
+          <AuthGate onAuthenticated={handleAuthenticated} />
+        ) : auth.user.role === 'admin' ? (
+          <AdminDashboard />
+        ) : (
+          <FieldApp user={auth.user} initialSession={initialSession} />
         )}
       </main>
     </div>

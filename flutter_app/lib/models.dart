@@ -39,6 +39,9 @@ class WorkerModel {
   final String name;
   final String phone;
   final String pin;
+  final String role;
+  final String adminStatus;
+  final String requestNote;
   final String assignedAreaId;
   final int assignedWardNo;
   final String areaNameBn;
@@ -58,6 +61,9 @@ class WorkerModel {
     required this.name,
     required this.phone,
     this.pin = '1234',
+    this.role = 'worker',
+    this.adminStatus = 'approved',
+    this.requestNote = '',
     required this.assignedAreaId,
     required this.assignedWardNo,
     this.areaNameBn = '',
@@ -78,6 +84,9 @@ class WorkerModel {
         name: j['name']?.toString() ?? '',
         phone: j['phone']?.toString() ?? '',
         pin: j['pin']?.toString() ?? '1234',
+        role: j['role']?.toString() ?? 'worker',
+        adminStatus: j['admin_status']?.toString() ?? 'approved',
+        requestNote: j['request_note']?.toString() ?? '',
         assignedAreaId: j['assigned_area_id']?.toString() ?? 'trishal-pourashava',
         assignedWardNo: (j['assigned_ward_no'] as num?)?.toInt() ?? 1,
         areaNameBn: j['area_name_bn']?.toString() ?? '',

@@ -32,9 +32,41 @@ export const api = {
   updateWorker: (id: string, payload: Record<string, unknown>) =>
     apiFetch<{ worker: Worker }>(`/api/workers/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   login: (phone: string, pin: string) =>
-    apiFetch<{ user: Worker; activeSession: FieldSession | null }>('/api/auth/login', {
+    apiFetch<{ user: Worker; activeSession: FieldSession | null; token: string }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ phone, pin })
+    }),
+  register: (payload: {
+    name: string;
+    phone: string;
+    pin: string;
+    role: 'worker' | 'admin';
+    assigned_area_id: string;
+    assigned_ward_no: number;
+    invite_code?: string;
+    request_note?: string;
+  }) =>
+    apiFetch<{
+      status: 'approved' | 'pending';
+      user: Worker;
+      activeSession?: FieldSession | null;
+      token?: string;
+      message_bn?: string;
+      message_en?: string;
+    }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  getAdminRequests: () => apiFetch<{ pending: Worker[]; admins: Worker[] }>('/api/admin/requests'),
+  decideAdminRequest: (id: string, decision: 'approved' | 'rejected') =>
+    apiFetch<{ user: Worker }>(`/api/admin/requests/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ decision })
+    }),
+  promoteUserRole: (id: string, role: 'admin' | 'worker') =>
+    apiFetch<{ user: Worker }>(`/api/admin/promote/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role })
     }),
   getSessions: (params?: { worker_id?: string; area_id?: string }) => {
     const qs = new URLSearchParams();

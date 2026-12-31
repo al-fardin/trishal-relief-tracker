@@ -38,6 +38,8 @@ export function AdminDashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [publicReport, setPublicReport] = useState<PublicReportResponse | null>(null);
+  const [pendingAdmins, setPendingAdmins] = useState<Worker[]>([]);
+  const [approvedAdmins, setApprovedAdmins] = useState<Worker[]>([]);
 
   const [activeTab, setActiveTab] = useState<'map' | 'list' | 'public' | 'workers' | 'audit'>('map');
   const [wsConnected, setWsConnected] = useState(false);
@@ -94,7 +96,7 @@ export function AdminDashboard() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [areasRes, workersRes, benRes, sessRes, statsRes] = await Promise.all([
+      const [areasRes, workersRes, benRes, sessRes, statsRes, adminReqRes] = await Promise.all([
         api.getAreas(),
         api.getWorkers(),
         api.getBeneficiaries({
@@ -106,13 +108,16 @@ export function AdminDashboard() {
           search: searchQuery
         }),
         api.getSessions(),
-        api.getStats()
+        api.getStats(),
+        api.getAdminRequests()
       ]);
       setAreas(areasRes.areas);
       setWorkers(workersRes.workers);
       setBeneficiaries(benRes.beneficiaries);
       setSessions(sessRes.sessions);
       setStats(statsRes);
+      setPendingAdmins(adminReqRes.pending);
+      setApprovedAdmins(adminReqRes.admins);
 
       if (!pathwaySession && sessRes.sessions.length > 0) {
         const latest = sessRes.sessions[0];
@@ -196,6 +201,13 @@ export function AdminDashboard() {
         api.getStats().then(setStats).catch(() => {});
       }
       if (event.type === 'WORKER_CREATED' || event.type === 'WORKER_UPDATED') {
+        api.getWorkers().then((r) => setWorkers(r.workers)).catch(() => {});
+      }
+      if (event.type === 'ADMIN_REQUESTED' || event.type === 'ADMIN_REQUEST_UPDATED') {
+        api.getAdminRequests().then((r) => {
+          setPendingAdmins(r.pending);
+          setApprovedAdmins(r.admins);
+        }).catch(() => {});
         api.getWorkers().then((r) => setWorkers(r.workers)).catch(() => {});
       }
       if (event.type === 'AREA_UPDATED') {
@@ -286,6 +298,26 @@ export function AdminDashboard() {
       await api.updateAreaWards(areaId, nextWards);
       const r = await api.getAreas();
       setAreas(r.areas);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDecideAdmin = async (id: string, decision: 'approved' | 'rejected') => {
+    try {
+      await api.decideAdminRequest(id, decision);
+      const r = await api.getAdminRequests();
+      setPendingAdmins(r.pending);
+      setApprovedAdmins(r.admins);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handlePromoteWorker = async (id: string) => {
+    try {
+      await api.promoteUserRole(id, 'admin');
+      await loadAll();
     } catch {
       // ignore
     }
@@ -854,17 +886,63 @@ export function AdminDashboard() {
         </div>
       )}
 
-      {/* TAB 4: WORKERS & AREA WARD CONFIG */}
+      {/* TAB 4: WORKERS, ADMIN PERMISSIONS & AREA WARD CONFIG */}
       {activeTab === 'workers' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
           <div className="lg:col-span-7 space-y-3">
+            {/* Pending Admin Permission Requests */}
+            <div className="bracket-card p-3.5 space-y-2">
+              <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                <span className="text-xs font-semibold text-[#E86A17]">
+                  {t('অ্যাডমিন পারমিশন অনুরোধ', 'Admin Permission Requests')}
+                </span>
+                <span className="font-num text-[10px] text-[#E86A17]">[{pendingAdmins.length}]</span>
+              </div>
+              {pendingAdmins.length === 0 ? (
+                <div className="text-xs text-white/45 py-1">{t('কোনো অপেক্ষমাণ অনুরোধ নেই।', 'No pending admin requests.')}</div>
+              ) : (
+                pendingAdmins.map((req) => (
+                  <div key={req.id} className="flex flex-wrap items-center justify-between gap-2 border border-[#E86A17]/40 bg-[#17110D] p-2.5 text-xs">
+                    <div>
+                      <div className="font-semibold text-white">{req.name}</div>
+                      <div className="text-white/55 font-num">{req.phone}</div>
+                      {req.request_note && <div className="text-[11px] text-white/75 mt-0.5">{req.request_note}</div>}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button onClick={() => handleDecideAdmin(req.id, 'approved')} className="btn-white px-2.5 py-1 text-[11px]">
+                        {t('অনুমোদন', 'Approve')}
+                      </button>
+                      <button
+                        onClick={() => handleDecideAdmin(req.id, 'rejected')}
+                        className="border border-white/25 px-2.5 py-1 text-[11px] text-white/75 hover:border-[#E86A17] hover:text-[#E86A17]"
+                      >
+                        {t('বাতিল', 'Reject')}
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+
+              {approvedAdmins.length > 0 && (
+                <div className="border-t border-white/10 pt-2 space-y-1">
+                  <div className="text-[10px] text-white/45">{t('সক্রিয় অ্যাডমিন', 'Active Admins')} ({approvedAdmins.length})</div>
+                  {approvedAdmins.map((a) => (
+                    <div key={a.id} className="flex items-center justify-between text-[11px] text-white/75">
+                      <span>{a.name}</span>
+                      <span className="font-num text-white/45">{a.phone}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="hairline-card p-3.5 space-y-2">
               <div className="flex items-center justify-between border-b border-white/10 pb-2">
                 <span className="text-xs font-semibold text-white">{t('ফিল্ড কর্মী', 'Field Workers')}</span>
                 <span className="font-num text-[10px] text-[#E86A17]">[{String(workers.length).padStart(2, '0')}]</span>
               </div>
               {workers.map((w) => (
-                <div key={w.id} className="flex items-center justify-between border border-white/10 bg-[#0D0D0D] p-2.5 text-xs">
+                <div key={w.id} className="flex items-center justify-between border border-white/10 bg-[#0D0D0D] p-2.5 text-xs gap-2">
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="font-semibold text-white">{w.name}</span>
@@ -875,11 +953,20 @@ export function AdminDashboard() {
                       <span className="font-num">{w.phone}</span>
                     </div>
                   </div>
-                  <div className="text-right font-num text-[11px] text-white/70">
-                    <div>
-                      {w.total_submissions ?? 0} {t('এন্ট্রি', 'entries')}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="text-right font-num text-[11px] text-white/70">
+                      <div>
+                        {w.total_submissions ?? 0} {t('এন্ট্রি', 'entries')}
+                      </div>
+                      <div className="text-white/45">{formatDist(w.total_walked_m ?? 0)}</div>
                     </div>
-                    <div className="text-white/45">{formatDist(w.total_walked_m ?? 0)}</div>
+                    <button
+                      type="button"
+                      onClick={() => handlePromoteWorker(w.id)}
+                      className="border border-white/15 px-2 py-1 text-[10px] text-white/70 hover:border-[#E86A17] hover:text-[#E86A17]"
+                    >
+                      {t('অ্যাডমিন', 'Make Admin')}
+                    </button>
                   </div>
                 </div>
               ))}

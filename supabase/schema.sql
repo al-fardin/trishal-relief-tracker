@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS workers (
   home_lat DOUBLE PRECISION,
   home_lng DOUBLE PRECISION,
   home_label TEXT DEFAULT '',
+  admin_status TEXT NOT NULL DEFAULT 'approved' CHECK (admin_status IN ('approved', 'pending', 'rejected')),
+  request_note TEXT DEFAULT '',
   is_active INTEGER NOT NULL DEFAULT 1,
   last_lat DOUBLE PRECISION,
   last_lng DOUBLE PRECISION,

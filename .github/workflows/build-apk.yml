@@ -53,12 +53,14 @@ jobs:
       - name: Publish Direct Download on GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: "Trishal Survey Android App (v1.0.0)"
+          tag_name: v1.1.0
+          name: "Trishal Survey Android App (v1.1.0)"
           body: |
-            ত্রিশাল সহায়তা জরিপ Android APK (সরাসরি লাইভ Render + Supabase ব্যাকএন্ডের সাথে কানেক্টেড)।
-
-            - **Direct APK Download:** নিচের `trishal-survey-latest.apk` ফাইলটি ডাউনলোড করে Android ফোনে ইনস্টল করুন।
+            ত্রিশাল সহায়তা জরিপ Android APK (v1.1.0)
+            - শুরুতেই অ্যাকাউন্ট তৈরি ও লগইন সিস্টেম
+            - অ্যাডমিনের জন্য আলাদা পারমিশন ও অনুমোদন সিস্টেম
+            - সাধারণ কর্মীর জন্য ম্যাপ-মুক্ত ডাটা এন্ট্রি + শুরু থেকে শেষ পর্যন্ত ব্যাকগ্রাউন্ড GPS ও দূরত্ব পরিমাপ
+            - অ্যাডমিন প্যানেলে HD লাইভ ম্যাপ ও পাথওয়ে ট্র্যাকিং
             - **Live Backend:** https://trishal-relief-tracker.onrender.com
           files: trishal-survey-latest.apk
           make_latest: true

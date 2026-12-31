@@ -204,14 +204,72 @@ async function runTests() {
     assert.equal(demo1.phone, undefined, 'Raw phone must not leak in public report');
     console.log('✓ 7. Peer Cross-Check, Immutable Audit Logs, & Privacy-Safe Masked Public Report verified');
 
-    // 8. Real-Time WebSocket Events
+    // 8. Auth Registration: Normal User instant vs Admin Permission Approval flow
+    const workerReg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'নতুন সাধারণ কর্মী',
+        phone: '01799000111',
+        pin: '4321',
+        role: 'worker',
+        assigned_area_id: 'bailar',
+        assigned_ward_no: 2
+      })
+    }).then((r) => r.json());
+    assert.equal(workerReg.status, 'approved');
+    assert.equal(workerReg.user.role, 'worker');
+    assert.ok(workerReg.token);
+
+    // Admin without invite code -> must be PENDING until approved!
+    const adminReqRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'নতুন অ্যাডমিন প্রার্থী',
+        phone: '01799000222',
+        pin: '4321',
+        role: 'admin',
+        request_note: 'ত্রিশাল সমন্বয়ক'
+      })
+    });
+    assert.equal(adminReqRes.status, 202);
+    const adminReq = await adminReqRes.json();
+    assert.equal(adminReq.status, 'pending');
+
+    // Pending admin cannot login yet (403 ADMIN_PENDING)
+    const blockedLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '01799000222', pin: '4321' })
+    });
+    assert.equal(blockedLogin.status, 403);
+
+    // Existing admin approves pending admin request -> login now succeeds!
+    const approveRes = await fetch(`${baseUrl}/api/admin/requests/${adminReq.user.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approved' })
+    }).then((r) => r.json());
+    assert.equal(approveRes.user.admin_status, 'approved');
+
+    const okAdminLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '01799000222', pin: '4321' })
+    });
+    assert.equal(okAdminLogin.status, 200);
+    console.log('✓ 8. Normal user direct registration + Admin permission approval flow verified');
+
+    // 9. Real-Time WebSocket Events
     await new Promise((r) => setTimeout(r, 120));
     const eventTypes = new Set(receivedEvents.map((e) => e.type));
     assert.ok(eventTypes.has('SESSION_STARTED'));
     assert.ok(eventTypes.has('WORKER_LOCATION'));
     assert.ok(eventTypes.has('NEW_SUBMISSION'));
     assert.ok(eventTypes.has('SUBMISSION_VERIFIED'));
-    console.log('✓ 8. Real-Time WebSocket broadcasts verified');
+    assert.ok(eventTypes.has('ADMIN_REQUESTED'));
+    console.log('✓ 9. Real-Time WebSocket broadcasts verified');
 
     console.log('\nALL V2 7-LAYER INTEGRITY, GOVT AID & PUBLIC REPORT CHECKS PASSED 100%!');
   } finally {

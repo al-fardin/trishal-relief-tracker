@@ -1,8 +1,12 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'api_service.dart';
 import 'config.dart';
 import 'i18n.dart';
+import 'models.dart';
 import 'screens/admin_screen.dart';
+import 'screens/auth_screen.dart';
 import 'screens/field_screen.dart';
 import 'theme.dart';
 
@@ -42,7 +46,62 @@ class HomeShell extends StatefulWidget {
 }
 
 class _HomeShellState extends State<HomeShell> {
-  String _mode = 'admin'; // admin | field
+  static const _authPrefKey = 'trishal_fl_auth_user_v1';
+
+  WorkerModel? _user;
+  SessionModel? _initialSession;
+  bool _restoring = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _restoreAuth();
+  }
+
+  Future<void> _restoreAuth() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_authPrefKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw) as Map<String, dynamic>;
+        _user = WorkerModel.fromJson(decoded);
+      }
+    } catch (_) {}
+    if (mounted) setState(() => _restoring = false);
+  }
+
+  Future<void> _handleAuthenticated(WorkerModel user, SessionModel? activeSession) async {
+    setState(() {
+      _user = user;
+      _initialSession = activeSession;
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _authPrefKey,
+      jsonEncode({
+        'id': user.id,
+        'name': user.name,
+        'phone': user.phone,
+        'role': user.role,
+        'admin_status': user.adminStatus,
+        'assigned_area_id': user.assignedAreaId,
+        'assigned_ward_no': user.assignedWardNo,
+        'area_name_bn': user.areaNameBn,
+        'area_name_en': user.areaNameEn,
+        'area_center_lat': user.areaCenterLat,
+        'area_center_lng': user.areaCenterLng,
+      }),
+    );
+  }
+
+  Future<void> _logout() async {
+    setState(() {
+      _user = null;
+      _initialSession = null;
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_authPrefKey);
+  }
 
   void _openServerDialog() {
     final ctrl = TextEditingController(text: AppConfig.baseUrl);
@@ -102,10 +161,17 @@ class _HomeShellState extends State<HomeShell> {
                       ),
                     ),
                   ),
-                  _navText('admin', l.t('অ্যাডমিন', 'Admin')),
-                  const SizedBox(width: 12),
-                  _navText('field', l.t('ফিল্ড', 'Field')),
-                  const SizedBox(width: 10),
+                  if (_user != null) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(border: Border.all(color: AppColors.hairline)),
+                      child: Text(
+                        _user!.role == 'admin' ? l.t('অ্যাডমিন', 'ADMIN') : l.t('কর্মী', 'USER'),
+                        style: AppTheme.geo(9, color: AppColors.signal),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
                   // BN | EN Toggle
                   Container(
                     decoration: BoxDecoration(border: Border.all(color: AppColors.borderStrong)),
@@ -116,30 +182,30 @@ class _HomeShellState extends State<HomeShell> {
                       ],
                     ),
                   ),
+                  if (_user != null) ...[
+                    const SizedBox(width: 6),
+                    InkWell(
+                      onTap: _logout,
+                      child: Container(
+                        padding: const EdgeInsets.all(5),
+                        decoration: BoxDecoration(border: Border.all(color: AppColors.hairline)),
+                        child: const Icon(Icons.logout, size: 15, color: AppColors.white),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
           ),
         ),
       ),
-      body: _mode == 'admin' ? AdminScreen(lang: l) : FieldScreen(lang: l),
-    );
-  }
-
-  Widget _navText(String id, String label) {
-    final active = _mode == id;
-    return GestureDetector(
-      onTap: () => setState(() => _mode = id),
-      child: Container(
-        padding: const EdgeInsets.only(bottom: 2),
-        decoration: BoxDecoration(
-          border: active ? const Border(bottom: BorderSide(color: AppColors.signal, width: 1.5)) : null,
-        ),
-        child: Text(
-          '${active ? '▸ ' : ''}$label',
-          style: AppTheme.bn(12, color: active ? AppColors.white : AppColors.muted),
-        ),
-      ),
+      body: _restoring
+          ? const Center(child: CircularProgressIndicator(color: AppColors.signal, strokeWidth: 1.8))
+          : _user == null
+              ? AuthScreen(lang: l, onAuthenticated: _handleAuthenticated)
+              : (_user!.role == 'admin'
+                  ? AdminScreen(lang: l)
+                  : FieldScreen(lang: l, user: _user!, initialSession: _initialSession)),
     );
   }
 

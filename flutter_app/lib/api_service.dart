@@ -113,6 +113,48 @@ class ApiService {
     );
   }
 
+  static Future<Map<String, dynamic>> register({
+    required String name,
+    required String phone,
+    required String pin,
+    required String role,
+    required String assignedAreaId,
+    required int assignedWardNo,
+    String inviteCode = '',
+    String requestNote = '',
+  }) async {
+    return _request('POST', '/api/auth/register', body: {
+      'name': name,
+      'phone': phone,
+      'pin': pin,
+      'role': role,
+      'assigned_area_id': assignedAreaId,
+      'assigned_ward_no': assignedWardNo,
+      'invite_code': inviteCode,
+      'request_note': requestNote,
+    });
+  }
+
+  static Future<({List<WorkerModel> pending, List<WorkerModel> admins})> getAdminRequests() async {
+    final data = await _request('GET', '/api/admin/requests');
+    return (
+      pending: (data['pending'] as List<dynamic>? ?? [])
+          .map((e) => WorkerModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      admins: (data['admins'] as List<dynamic>? ?? [])
+          .map((e) => WorkerModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+    );
+  }
+
+  static Future<void> decideAdminRequest(String id, String decision) async {
+    await _request('PATCH', '/api/admin/requests/$id', body: {'decision': decision});
+  }
+
+  static Future<void> promoteUserRole(String id, String role) async {
+    await _request('PATCH', '/api/admin/promote/$id', body: {'role': role});
+  }
+
   static Future<List<SessionModel>> getSessions() async {
     final data = await _request('GET', '/api/sessions');
     return (data['sessions'] as List<dynamic>? ?? [])

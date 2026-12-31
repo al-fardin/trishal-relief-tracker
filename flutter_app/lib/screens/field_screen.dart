@@ -382,7 +382,12 @@ class _FieldScreenState extends State<FieldScreen> {
                   Text(_loginErr!, style: AppTheme.bn(12, color: AppColors.signal)),
                 ],
                 const SizedBox(height: 14),
-                ElevatedButton(onPressed: () => _login(), child: Text(l.t('প্রবেশ করুন →', 'Sign In →'))),
+                ElevatedButton.icon(
+                  onPressed: () => _login(),
+                  icon: const Icon(Icons.arrow_forward, size: 16),
+                  iconAlignment: IconAlignment.end,
+                  label: Text(l.t('প্রবেশ করুন', 'Sign In')),
+                ),
                 if (_demoWorkers.isNotEmpty) ...[
                   const Divider(color: AppColors.hairline, height: 26),
                   ..._demoWorkers.map(
@@ -641,9 +646,11 @@ class _FieldScreenState extends State<FieldScreen> {
                 title: Text(l.t('সরেজমিনে উপস্থিত ও নিরপেক্ষ', 'Visited on-site & impartial'), style: AppTheme.bn(11)),
               ),
               const SizedBox(height: 6),
-              ElevatedButton(
+              ElevatedButton.icon(
                 onPressed: _submitting ? null : _submit,
-                child: Text(_submitting ? l.t('সেভ হচ্ছে...', 'Saving...') : l.t('সাবমিট →', 'Submit →')),
+                icon: const Icon(Icons.arrow_forward, size: 16),
+                iconAlignment: IconAlignment.end,
+                label: Text(_submitting ? l.t('সেভ হচ্ছে...', 'Saving...') : l.t('সাবমিট', 'Submit')),
               ),
             ],
           ),

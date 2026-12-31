@@ -1,0 +1,31 @@
+name: Render 10-Minute Keep-Alive Ping
+
+on:
+  schedule:
+    # Pings Render backend every 10 minutes so free-tier instance stays awake 24/7
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render /api/ping
+        env:
+          RENDER_HEALTH_URL: ${{ secrets.RENDER_HEALTH_URL }}
+        run: |
+          if [ -z "$RENDER_HEALTH_URL" ]; then
+            echo "RENDER_HEALTH_URL secret not configured yet; skipping."
+            exit 0
+          fi
+          echo "Pinging $RENDER_HEALTH_URL ..."
+          for i in 1 2 3; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 25 "$RENDER_HEALTH_URL" || echo "000")
+            echo "Attempt $i -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Service did not return 200 after 3 attempts (cold start or offline)"
+          exit 0

@@ -1,0 +1,219 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg-canvas: #0a0a0a;
+    --bg-surface: #121212;
+    --bg-elevated: #1a1a1a;
+    --border-hairline: rgba(255, 255, 255, 0.13);
+    --signal: #e86a17;
+  }
+
+  html,
+  body {
+    background-color: #0a0a0a;
+    color: #f2f2f2;
+    font-family: 'Times New Roman', 'Tiro Bangla', 'Noto Serif Bengali', Times, Georgia, serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  input,
+  select,
+  textarea {
+    border-radius: 0;
+  }
+}
+
+.font-geo {
+  font-family: 'Space Grotesk', 'Helvetica Neue', Arial, sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.font-num {
+  font-family: 'Space Grotesk', 'Helvetica Neue', Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature editorial frame with burnt-orange L-brackets (top-left & bottom-right) */
+.bracket-card {
+  position: relative;
+  background: #121212;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+}
+
+.bracket-card::before,
+.bracket-card::after {
+  content: '';
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+}
+
+.bracket-card::before {
+  top: -1px;
+  left: -1px;
+  border-top: 1.5px solid #e86a17;
+  border-left: 1.5px solid #e86a17;
+}
+
+.bracket-card::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 1.5px solid #e86a17;
+  border-right: 1.5px solid #e86a17;
+}
+
+/* Minimal hairline frame */
+.hairline-card {
+  background: #121212;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+/* Primary stark-white editorial button */
+.btn-white {
+  background: #ffffff;
+  color: #0a0a0a;
+  font-weight: 600;
+  transition: background-color 150ms ease, opacity 150ms ease;
+}
+.btn-white:hover {
+  background: #e6e6e6;
+}
+.btn-white:disabled {
+  opacity: 0.45;
+}
+
+/* Leaflet editorial styling */
+.leaflet-container {
+  font-family: 'Times New Roman', 'Tiro Bangla', 'Noto Serif Bengali', serif !important;
+  background: #0d0d0d !important;
+}
+
+.leaflet-tile-pane img.leaflet-tile {
+  filter: contrast(1.07) saturate(1.06);
+}
+
+.leaflet-control-zoom {
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.leaflet-control-zoom a {
+  background: #111111 !important;
+  color: #f2f2f2 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14) !important;
+  border-radius: 0 !important;
+  width: 30px !important;
+  height: 30px !important;
+  line-height: 28px !important;
+}
+
+.leaflet-control-zoom a:hover {
+  background: #1f1f1f !important;
+  color: #e86a17 !important;
+}
+
+.leaflet-tooltip {
+  background: #111111 !important;
+  color: #f2f2f2 !important;
+  border: 1px solid rgba(255, 255, 255, 0.2) !important;
+  border-radius: 0 !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.7) !important;
+  padding: 6px 8px !important;
+}
+
+.leaflet-tooltip-top::before {
+  border-top-color: #111111 !important;
+}
+
+/* Live worker pulse marker (signal orange + white core) */
+.live-dot {
+  position: relative;
+  width: 18px;
+  height: 18px;
+}
+
+.live-dot::before {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  border-radius: 9999px;
+  border: 1.5px solid #e86a17;
+  background: rgba(232, 106, 23, 0.24);
+  animation: livePulse 1.8s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+.live-dot-core {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #e86a17;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+}
+
+@keyframes livePulse {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.95;
+  }
+  85%,
+  100% {
+    transform: scale(2);
+    opacity: 0;
+  }
+}
+
+/* Architectural diamond/square house pin */
+.editorial-pin {
+  width: 22px;
+  height: 22px;
+  transform: rotate(45deg);
+  border: 2px solid #ffffff;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.editorial-pin-inner {
+  transform: rotate(-45deg);
+  color: #0a0a0a;
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.home-anchor-pin {
+  width: 22px;
+  height: 22px;
+  background: #0a0a0a;
+  border: 1.5px solid #e86a17;
+  color: #e86a17;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+::-webkit-scrollbar-track {
+  background: #0a0a0a;
+}
+::-webkit-scrollbar-thumb {
+  background: #2e2e2e;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #e86a17;
+}

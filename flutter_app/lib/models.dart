@@ -206,6 +206,8 @@ class BeneficiaryModel {
   final String fatherOrHusband;
   final String paraVillage;
   final String holdingNo;
+  final String phone;
+  final String nid;
   final String category;
   final String houseType;
   final String govtAidStatus;
@@ -243,6 +245,8 @@ class BeneficiaryModel {
     required this.fatherOrHusband,
     required this.paraVillage,
     this.holdingNo = '',
+    this.phone = '',
+    this.nid = '',
     required this.category,
     required this.houseType,
     required this.govtAidStatus,
@@ -281,6 +285,8 @@ class BeneficiaryModel {
         fatherOrHusband: j['father_or_husband']?.toString() ?? '',
         paraVillage: j['para_village']?.toString() ?? '',
         holdingNo: j['holding_no']?.toString() ?? '',
+        phone: j['phone']?.toString() ?? '',
+        nid: j['nid']?.toString() ?? '',
         category: j['category']?.toString() ?? '',
         houseType: j['house_type']?.toString() ?? '',
         govtAidStatus: j['govt_aid_status']?.toString() ?? 'never',

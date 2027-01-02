@@ -63,82 +63,107 @@ class _UpdateDialogState extends State<UpdateDialog> {
     final pct = _progress != null ? '${(_progress! * 100).round()}%' : '';
 
     return Dialog(
-      backgroundColor: AppColors.carbon,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.zero,
-        side: BorderSide(color: AppColors.signal, width: 1.2),
-      ),
+      backgroundColor: AppColors.pureWhite,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text('LIVE UPDATE', style: AppTheme.geo(10, weight: FontWeight.w700, color: AppColors.signal)),
-                Text(
-                  'v${widget.info.currentVersion} → v${widget.info.latestVersion}',
-                  style: AppTheme.geo(11, color: AppColors.white),
+                const InkIconTile(
+                  icon: Icons.system_update_rounded,
+                  size: 40,
+                  iconSize: 20,
+                  bg: AppColors.ink,
+                  fg: AppColors.sun,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('LIVE UPDATE', style: AppTheme.geo(10, weight: FontWeight.w700, color: AppColors.ash)),
+                      Text(
+                        l.t('নতুন আপডেট পাওয়া গেছে', 'New Update Available'),
+                        style: AppTheme.bn(16, weight: FontWeight.w700),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              l.t('নতুন আপডেট পাওয়া গেছে', 'New Update Available'),
-              style: AppTheme.bn(16, weight: FontWeight.w700),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: AppColors.sunSoft,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                  child: Text(
+                    'v${widget.info.currentVersion} → v${widget.info.latestVersion}',
+                    style: AppTheme.geo(11, weight: FontWeight.w700, color: AppColors.ink),
+                  ),
+                ),
+                if (widget.info.apkSizeBytes > 0) ...[
+                  const SizedBox(width: 8),
+                  Text('ARM64 · ${_fmtMb(widget.info.apkSizeBytes)}', style: AppTheme.geo(11, color: AppColors.ash)),
+                ],
+              ],
             ),
-            if (widget.info.apkSizeBytes > 0) ...[
-              const SizedBox(height: 2),
-              Text(
-                'ARM64 · ${_fmtMb(widget.info.apkSizeBytes)}',
-                style: AppTheme.geo(11, color: AppColors.muted),
-              ),
-            ],
             if (widget.info.releaseNotes.trim().isNotEmpty) ...[
-              const SizedBox(height: 10),
+              const SizedBox(height: 12),
               Container(
                 constraints: const BoxConstraints(maxHeight: 110),
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(color: AppColors.obsidian, border: Border.all(color: AppColors.hairline)),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(16),
+                ),
                 child: SingleChildScrollView(
-                  child: Text(widget.info.releaseNotes.trim(), style: AppTheme.bn(11, color: AppColors.white)),
+                  child: Text(widget.info.releaseNotes.trim(), style: AppTheme.bn(12, color: AppColors.ink)),
                 ),
               ),
             ],
             if (_downloading) ...[
-              const SizedBox(height: 12),
-              LinearProgressIndicator(
-                value: _progress,
-                backgroundColor: AppColors.obsidian,
-                color: AppColors.signal,
-                minHeight: 5,
+              const SizedBox(height: 14),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(99),
+                child: LinearProgressIndicator(
+                  value: _progress,
+                  backgroundColor: AppColors.mist,
+                  color: AppColors.ink,
+                  minHeight: 7,
+                ),
               ),
               const SizedBox(height: 6),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(l.t('ডাউনলোড হচ্ছে...', 'Downloading...'), style: AppTheme.bn(11, color: AppColors.muted)),
+                  Text(l.t('ডাউনলোড হচ্ছে...', 'Downloading...'), style: AppTheme.bn(11, color: AppColors.ash)),
                   Text(
                     '${_fmtMb(_received)}${_total > 0 ? ' / ${_fmtMb(_total)}' : ''} $pct',
-                    style: AppTheme.geo(11, color: AppColors.signal),
+                    style: AppTheme.geo(11, weight: FontWeight.w700, color: AppColors.ink),
                   ),
                 ],
               ),
             ],
             if (_error != null) ...[
               const SizedBox(height: 8),
-              Text(_error!, style: AppTheme.bn(11, color: AppColors.signal)),
+              Text(_error!, style: AppTheme.bn(11, color: AppColors.danger)),
             ],
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
             Row(
               children: [
                 if (!_downloading)
                   Expanded(
                     child: OutlinedButton(
                       onPressed: () => Navigator.pop(context),
-                      child: Text(l.t('পরে', 'Later'), style: const TextStyle(fontSize: 12)),
+                      child: Text(l.t('পরে', 'Later')),
                     ),
                   ),
                 if (!_downloading) const SizedBox(width: 8),
@@ -147,20 +172,19 @@ class _UpdateDialogState extends State<UpdateDialog> {
                   child: ElevatedButton(
                     onPressed: _downloading ? null : _startDownload,
                     child: Text(
-                      _downloading ? l.t('অপেক্ষা করুন...', 'Downloading...') : l.t('আপডেট ডাউনলোড', 'Download & Install'),
-                      style: const TextStyle(fontSize: 12),
+                      _downloading ? l.t('অপেক্ষা করুন...', 'Downloading...') : l.t('আপডেট ইনস্টল', 'Download & Install'),
                     ),
                   ),
                 ),
               ],
             ),
             if (!_downloading) ...[
-              const SizedBox(height: 6),
+              const SizedBox(height: 4),
               TextButton(
                 onPressed: () => launchUrl(Uri.parse(widget.info.apkUrl), mode: LaunchMode.externalApplication),
                 child: Text(
                   l.t('ব্রাউজার দিয়ে ডাউনলোড ↗', 'Download via Browser ↗'),
-                  style: AppTheme.bn(11, color: AppColors.muted),
+                  style: AppTheme.bn(11, color: AppColors.ash),
                 ),
               ),
             ],

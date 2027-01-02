@@ -1,4 +1,4 @@
-import { ArrowRight, Camera, Play, Radio, RefreshCw, Square, Wifi, WifiOff } from 'lucide-react';
+import { ArrowRight, Camera, Clock, Footprints, Navigation, Play, RefreshCw, Square, Wifi, WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { captureWatermarkedFrame, generateDemoHouseProofPhoto, haversineMeters } from '../lib/geo';
@@ -51,18 +51,21 @@ interface FieldAppProps {
 }
 
 /**
- * Normal User / Field Collector Screen
- * Strictly NO MAP shown to worker — silent background GPS & distance measurement
- * from Start until Finish, streamed live to Admin Map!
+ * Normal User / Field Collector Screen — Light Minimalist UI matching reference image
+ * - Strictly NO MAP shown to normal user
+ * - Includes Union/Pourashava + Dynamic Ward selectors directly inside the Data Entry Form
+ * - Silent GPS & walked-distance measurement from Start until Finish, streamed live to Admin
  */
 export function FieldApp({ user, initialSession }: FieldAppProps) {
   const { lang, t, areaName, wardLabel, formatDist } = useLang();
 
   const [areas, setAreas] = useState<Area[]>([]);
   const [session, setSession] = useState<FieldSession | null>(initialSession);
+
+  // Selected Union/Pourashava + Ward INSIDE the form!
+  const [selectedAreaId, setSelectedAreaId] = useState<string>(user.assigned_area_id || 'trishal-pourashava');
   const [selectedWard, setSelectedWard] = useState<number>(user.assigned_ward_no || 1);
 
-  // Silent Location, Distance, Duration & Motion State (NO MAP!)
   const [gpsMode, setGpsMode] = useState<'real' | 'simulator'>('real');
   const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; accuracy: number } | null>(() =>
     user.last_lat != null && user.last_lng != null
@@ -87,7 +90,6 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
   const [simulateOffline, setSimulateOffline] = useState(false);
   const [queuedCount, setQueuedCount] = useState(0);
 
-  // Live Camera
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -130,14 +132,32 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
     setQueuedCount(getQueuedLocations().length + getQueuedSubmissions().length);
   }, []);
 
+  // Load areas AND auto-restore active session on page refresh (Bug fix!)
   useEffect(() => {
     api.getAreas().then((r) => setAreas(r.areas)).catch(() => {});
     refreshQueueCount();
-  }, [refreshQueueCount]);
+
+    if (!initialSession) {
+      api
+        .getSessions({ worker_id: user.id })
+        .then((r) => {
+          const active = r.sessions.find((s) => s.status === 'active');
+          if (active) {
+            setSession(active);
+            setSelectedAreaId(active.area_id);
+            setSelectedWard(active.ward_no);
+            setWalkedMeters(active.total_distance_m || 0);
+            setEntriesInShift(active.submissions_count || 0);
+            shiftStartRef.current = new Date(active.started_at).getTime();
+          }
+        })
+        .catch(() => {});
+    }
+  }, [user.id, initialSession, refreshQueueCount]);
 
   const currentArea = useMemo(
-    () => areas.find((a) => a.id === user.assigned_area_id) || null,
-    [areas, user.assigned_area_id]
+    () => areas.find((a) => a.id === selectedAreaId) || null,
+    [areas, selectedAreaId]
   );
 
   const areaWards = useMemo(
@@ -145,7 +165,6 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
     [currentArea]
   );
 
-  // Shift duration + Dwell timer
   useEffect(() => {
     if (!session) return;
     if (!shiftStartRef.current) shiftStartRef.current = Date.now();
@@ -160,7 +179,6 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
     return () => clearInterval(timer);
   }, [session]);
 
-  // Accelerometer step detection
   useEffect(() => {
     if (!session || gpsMode !== 'real' || typeof window === 'undefined' || !('DeviceMotionEvent' in window)) return;
     const handler = (ev: DeviceMotionEvent) => {
@@ -226,7 +244,6 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
     [session, user.id, simulateOffline, refreshQueueCount]
   );
 
-  // Silent Real GPS Tracker (streams to Admin Map live!)
   useEffect(() => {
     if (!session || gpsMode !== 'real') {
       if (watchIdRef.current !== null && navigator.geolocation) {
@@ -265,11 +282,10 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
     setFinishedSummary(null);
     setGpsError('');
 
-    let startLat = currentPos?.lat ?? user.area_center_lat ?? 24.5778;
-    let startLng = currentPos?.lng ?? user.area_center_lng ?? 90.3948;
+    let startLat = currentPos?.lat ?? currentArea?.center_lat ?? user.area_center_lat ?? 24.5778;
+    let startLng = currentPos?.lng ?? currentArea?.center_lng ?? user.area_center_lng ?? 90.3948;
     let acc = currentPos?.accuracy ?? 10;
 
-    // Request real GPS location immediately on Start!
     if (gpsMode === 'real' && navigator.geolocation) {
       try {
         const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
@@ -285,7 +301,7 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
 
     const res = await api.startSession({
       worker_id: user.id,
-      area_id: user.assigned_area_id,
+      area_id: selectedAreaId,
       ward_no: selectedWard,
       lat: startLat,
       lng: startLng,
@@ -319,8 +335,8 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
   const simulateWalk40m = async () => {
     if (!session) return;
     setGpsMode('simulator');
-    let lat = currentPos?.lat ?? user.area_center_lat ?? 24.5778;
-    let lng = currentPos?.lng ?? user.area_center_lng ?? 90.3948;
+    let lat = currentPos?.lat ?? currentArea?.center_lat ?? 24.5778;
+    let lng = currentPos?.lng ?? currentArea?.center_lng ?? 90.3948;
     for (let i = 0; i < 3; i++) {
       lat += 0.00012;
       lng += 0.00011;
@@ -395,7 +411,7 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
   const handleSubmitBeneficiary = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!session) {
-      setLastResult({ error: t('তথ্য দেওয়ার আগে "কাজ শুরু করুন" বাটনে চাপুন।', 'Tap "Start" before submitting entries.') });
+      setLastResult({ error: t('তথ্য দেওয়ার আগে "শুরু করুন" বাটনে চাপুন।', 'Tap "Start" before submitting.') });
       return;
     }
     if (!currentPos) return;
@@ -409,7 +425,7 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
     const payload = {
       session_id: session.id,
       worker_id: user.id,
-      area_id: user.assigned_area_id,
+      area_id: selectedAreaId,
       ward_no: selectedWard,
       full_name: form.full_name,
       father_or_husband: form.father_or_husband,
@@ -487,17 +503,194 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
   };
 
   return (
-    <div className="max-w-lg mx-auto px-3 pt-3 pb-16 space-y-3">
-      {/* Worker Info + Area/Ward Bar */}
-      <div className="hairline-card px-3 py-2.5 flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-sm font-bold text-white leading-tight truncate">{user.name}</div>
-          <div className="flex items-center gap-2 text-[11px] text-[#E86A17] mt-0.5">
-            <span className="truncate">{areaName(currentArea, user.area_name_bn, user.area_name_en)}</span>
+    <div className="max-w-lg mx-auto px-4 pt-2 pb-16 space-y-4">
+      {/* Offline Queue Banner */}
+      {queuedCount > 0 && (
+        <div className="soft-card p-3.5 flex items-center justify-between bg-[#FFF9DB] border border-[#FFD52E] text-xs">
+          <span className="font-bold text-[#1C1C2B]">
+            {t('অফলাইন কিউ', 'Offline Queue')}: {queuedCount}
+          </span>
+          <button onClick={handleSyncOffline} className="btn-ink-pill px-3.5 py-1.5 text-[11px] flex items-center gap-1">
+            <RefreshCw className="h-3 w-3" /> {t('সিঙ্ক', 'Sync')}
+          </button>
+        </div>
+      )}
+
+      {/* MAP-FREE Silent GPS & Distance Tracking Card (Reference Light Aesthetic!) */}
+      <div className="soft-card p-4 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className={`h-11 w-11 rounded-2xl flex items-center justify-center shrink-0 ${session ? 'bg-[#FFD52E] text-[#1C1C2B]' : 'bg-[#EEF0F5] text-[#8A8D9F]'}`}>
+              <Navigation className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="text-sm font-extrabold text-[#1C1C2B]">
+                {session ? t('লোকেশন ট্র্যাকিং চালু', 'Tracking Active') : t('ফিল্ড কাজ শুরু করুন', 'Start Field Shift')}
+              </div>
+              <div className="text-[11px] text-[#8A8D9F] font-num">
+                {session && currentPos
+                  ? `${t('GPS সক্রিয়', 'GPS Active')} · ±${Math.round(currentPos.accuracy)}m`
+                  : t('শুরু করলে দূরত্ব ও অবস্থান রেকর্ড হবে', 'Tracks walked distance & GPS silently')}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => {
+                const next = !simulateOffline;
+                setSimulateOffline(next);
+                if (!next) handleSyncOffline();
+              }}
+              className={`h-9 w-9 rounded-2xl flex items-center justify-center transition ${
+                simulateOffline ? 'bg-[#FFD52E] text-[#1C1C2B]' : 'bg-[#F4F6FA] text-[#1C1C2B]'
+              }`}
+              title={simulateOffline ? 'Offline' : 'Online'}
+            >
+              {simulateOffline ? <WifiOff className="h-4 w-4" /> : <Wifi className="h-4 w-4" />}
+            </button>
+
+            {!session ? (
+              <button onClick={handleStartShift} className="btn-ink-pill px-4 py-2.5 text-xs flex items-center gap-1.5">
+                <Play className="h-3.5 w-3.5 text-[#FFD52E]" /> {t('শুরু', 'Start')}
+              </button>
+            ) : (
+              <button
+                onClick={handleFinishShift}
+                className="rounded-full bg-red-600 px-4 py-2.5 text-xs font-bold text-white shadow flex items-center gap-1.5 hover:bg-red-700 transition"
+              >
+                <Square className="h-3 w-3" /> {t('শেষ', 'Finish')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 4 Floating Soft Metric Tiles */}
+        <div className="grid grid-cols-4 gap-2 text-center">
+          <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
+            <div className="text-[10px] font-medium text-[#8A8D9F]">{t('দূরত্ব', 'Distance')}</div>
+            <div className="font-num text-xs font-extrabold text-[#1C1C2B] mt-0.5">{formatDist(walkedMeters)}</div>
+          </div>
+          <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
+            <div className="text-[10px] font-medium text-[#8A8D9F] flex items-center justify-center gap-0.5">
+              <Clock className="h-2.5 w-2.5" /> {t('সময়', 'Time')}
+            </div>
+            <div className="font-num text-xs font-extrabold text-[#1C1C2B] mt-0.5">{formatDuration(shiftSeconds)}</div>
+          </div>
+          <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
+            <div className="text-[10px] font-medium text-[#8A8D9F] flex items-center justify-center gap-0.5">
+              <Footprints className="h-2.5 w-2.5" /> {t('পদক্ষেপ', 'Steps')}
+            </div>
+            <div className="font-num text-xs font-extrabold text-[#1C1C2B] mt-0.5">{stepsCount}</div>
+          </div>
+          <div className="rounded-2xl bg-[#FFFCE6] p-2.5">
+            <div className="text-[10px] font-medium text-[#8A8D9F]">{t('এন্ট্রি', 'Entries')}</div>
+            <div className="font-num text-xs font-extrabold text-[#1C1C2B] mt-0.5">{entriesInShift}</div>
+          </div>
+        </div>
+
+        {gpsError && <div className="text-[11px] font-medium text-red-600">{gpsError}</div>}
+
+        {session && (
+          <div className="flex items-center justify-between pt-1 text-[11px]">
+            <div className="flex rounded-full bg-[#EEF0F5] p-0.5">
+              <button
+                type="button"
+                onClick={() => setGpsMode('real')}
+                className={`rounded-full px-3 py-1 font-bold ${gpsMode === 'real' ? 'bg-[#1C1C2B] text-white' : 'text-[#8A8D9F]'}`}
+              >
+                GPS
+              </button>
+              <button
+                type="button"
+                onClick={() => setGpsMode('simulator')}
+                className={`rounded-full px-3 py-1 font-bold ${gpsMode === 'simulator' ? 'bg-[#FFD52E] text-[#1C1C2B]' : 'text-[#8A8D9F]'}`}
+              >
+                {t('টেস্ট', 'Test')}
+              </button>
+            </div>
+            {gpsMode === 'simulator' && (
+              <button
+                type="button"
+                onClick={simulateWalk40m}
+                className="btn-sun-pill px-3 py-1 text-[11px]"
+              >
+                +40m {t('হাঁটুন', 'Walk')}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Shift Finish Summary */}
+      {finishedSummary && (
+        <div className="soft-card p-4 bg-[#1C1C2B] text-white text-xs space-y-1">
+          <div className="font-bold text-[#FFD52E]">{t('ফিল্ড কাজ সম্পন্ন ✓', 'Shift Completed ✓')}</div>
+          <div className="font-num text-white/90">
+            {t('মোট দূরত্ব', 'Distance')}: {formatDist(finishedSummary.distanceM)} · {t('সময়', 'Time')}:{' '}
+            {formatDuration(finishedSummary.durationSec)} · {t('এন্ট্রি', 'Entries')}: {finishedSummary.entries}
+          </div>
+        </div>
+      )}
+
+      {lastResult && (
+        <div className="soft-card p-4 border-l-4 border-[#FFD52E] text-xs space-y-1">
+          {lastResult.error && <div className="font-bold text-red-600">{lastResult.error}</div>}
+          {lastResult.queued && <div className="font-bold text-[#1C1C2B]">{t('অফলাইন কিউতে সেভ হয়েছে।', 'Saved to offline queue.')}</div>}
+          {lastResult.beneficiary && (
+            <div className="flex items-center justify-between font-bold text-[#1C1C2B]">
+              <span>
+                {lastResult.beneficiary.full_name} — {t('সেভ হয়েছে ✓', 'Saved ✓')}
+              </span>
+              <span className="rounded-full bg-[#FFD52E] px-2.5 py-0.5 font-num text-[11px]">
+                P{lastResult.beneficiary.priority_score}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* DATA ENTRY FORM WITH UNION / POURASHAVA + DYNAMIC WARD INSIDE! */}
+      <form
+        onSubmit={handleSubmitBeneficiary}
+        onFocus={() => {
+          if (!formStartTimeRef.current) formStartTimeRef.current = Date.now();
+        }}
+        className={`soft-card p-5 space-y-3.5 text-xs transition ${!session ? 'opacity-55' : ''}`}
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-extrabold text-[#1C1C2B]">{t('তথ্য এন্ট্রি ফর্ম', 'Data Entry Form')}</h3>
+          <span className={`rounded-full px-3 py-1 text-[10px] font-bold ${session ? 'bg-[#FFD52E] text-[#1C1C2B]' : 'bg-[#EEF0F5] text-[#8A8D9F]'}`}>
+            {session ? t('সক্রিয়', 'READY') : t('আগে শুরু করুন', 'START FIRST')}
+          </span>
+        </div>
+
+        {/* Union/Pourashava + Dynamic Ward INSIDE Form */}
+        <div className="rounded-2xl bg-[#F4F6FA] p-3 space-y-2">
+          <div className="text-[11px] font-bold text-[#1C1C2B]">{t('এলাকা ও ওয়ার্ড নির্বাচন *', 'Union / Pourashava & Ward *')}</div>
+          <div className="grid grid-cols-2 gap-2">
             <select
+              required
+              disabled={!session}
+              value={selectedAreaId}
+              onChange={(e) => {
+                setSelectedAreaId(e.target.value);
+                setSelectedWard(1);
+              }}
+              className="rounded-xl bg-white px-3 py-2.5 text-xs font-medium text-[#1C1C2B] shadow-sm focus:outline-none"
+            >
+              {areas.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {areaName(a)}
+                </option>
+              ))}
+            </select>
+            <select
+              required
+              disabled={!session}
               value={selectedWard}
               onChange={(e) => setSelectedWard(Number(e.target.value))}
-              className="border border-white/20 bg-[#0A0A0A] px-1.5 py-0.5 text-[10px] text-white"
+              className="rounded-xl bg-white px-3 py-2.5 text-xs font-medium text-[#1C1C2B] shadow-sm focus:outline-none"
             >
               {areaWards.map((w) => (
                 <option key={w} value={w}>
@@ -507,212 +700,62 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
             </select>
           </div>
         </div>
-        <button
-          onClick={() => {
-            const next = !simulateOffline;
-            setSimulateOffline(next);
-            if (!next) handleSyncOffline();
-          }}
-          className={`border px-2 py-1 text-[10px] font-geo flex items-center gap-1 shrink-0 ${
-            simulateOffline ? 'border-[#E86A17] text-[#E86A17]' : 'border-white/20 text-white/80'
-          }`}
-        >
-          {simulateOffline ? <WifiOff className="h-3 w-3" /> : <Wifi className="h-3 w-3" />}
-          {simulateOffline ? 'OFF' : 'ON'}
-        </button>
-      </div>
-
-      {queuedCount > 0 && (
-        <div className="border border-[#E86A17] bg-[#18120C] px-3 py-2 flex items-center justify-between text-xs">
-          <span className="text-[#E86A17]">
-            {t('কিউ', 'Queue')}: {queuedCount}
-          </span>
-          <button onClick={handleSyncOffline} className="btn-white px-2.5 py-1 text-[11px] flex items-center gap-1">
-            <RefreshCw className="h-3 w-3" /> {t('সিঙ্ক', 'Sync')}
-          </button>
-        </div>
-      )}
-
-      {/* MAP-FREE Silent GPS Tracking & Distance Card */}
-      <div className="bracket-card p-3.5 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Radio className={`h-4 w-4 ${session ? 'text-[#E86A17] animate-pulse' : 'text-white/35'}`} />
-            <div>
-              <div className="text-xs font-bold text-white">
-                {session ? t('লোকেশন ট্র্যাকিং চালু', 'Location Tracking Active') : t('ফিল্ড কাজ বন্ধ', 'Shift Not Started')}
-              </div>
-              <div className="text-[10px] text-white/50 font-num">
-                {session && currentPos
-                  ? `${t('GPS লক', 'GPS Lock')} · ±${Math.round(currentPos.accuracy)}m`
-                  : t('শুরু করলে দূরত্ব ও অবস্থান রেকর্ড হবে', 'Tap Start to track distance & GPS')}
-              </div>
-            </div>
-          </div>
-
-          {!session ? (
-            <button onClick={handleStartShift} className="btn-white px-4 py-2 text-xs flex items-center gap-1.5 shrink-0">
-              <Play className="h-3.5 w-3.5" /> {t('শুরু করুন', 'Start')}
-            </button>
-          ) : (
-            <button
-              onClick={handleFinishShift}
-              className="border border-[#E86A17] text-[#E86A17] px-3.5 py-2 text-xs flex items-center gap-1.5 shrink-0 hover:bg-[#E86A17] hover:text-black transition"
-            >
-              <Square className="h-3 w-3" /> {t('শেষ করুন', 'Finish')}
-            </button>
-          )}
-        </div>
-
-        {/* Clean 4-Cell Walk Distance / Time / Steps / Entries */}
-        <div className="grid grid-cols-4 border border-white/10 bg-[#0A0A0A] divide-x divide-white/10 text-center">
-          <div className="py-2 px-1">
-            <div className="text-[10px] text-white/45">{t('দূরত্ব', 'Distance')}</div>
-            <div className="font-num text-xs font-semibold text-[#E86A17] mt-0.5">{formatDist(walkedMeters)}</div>
-          </div>
-          <div className="py-2 px-1">
-            <div className="text-[10px] text-white/45">{t('সময়', 'Time')}</div>
-            <div className="font-num text-xs text-white mt-0.5">{formatDuration(shiftSeconds)}</div>
-          </div>
-          <div className="py-2 px-1">
-            <div className="text-[10px] text-white/45">{t('পদক্ষেপ', 'Steps')}</div>
-            <div className="font-num text-xs text-white mt-0.5">{stepsCount}</div>
-          </div>
-          <div className="py-2 px-1">
-            <div className="text-[10px] text-white/45">{t('এন্ট্রি', 'Entries')}</div>
-            <div className="font-num text-xs text-white mt-0.5">{entriesInShift}</div>
-          </div>
-        </div>
-
-        {gpsError && <div className="text-[11px] text-[#E86A17]">{gpsError}</div>}
-
-        {session && (
-          <div className="flex items-center justify-between border-t border-white/10 pt-2 text-[10px]">
-            <div className="flex border border-white/15">
-              <button
-                type="button"
-                onClick={() => setGpsMode('real')}
-                className={`px-2 py-0.5 ${gpsMode === 'real' ? 'bg-white text-black font-semibold' : 'text-white/60'}`}
-              >
-                GPS
-              </button>
-              <button
-                type="button"
-                onClick={() => setGpsMode('simulator')}
-                className={`px-2 py-0.5 ${gpsMode === 'simulator' ? 'bg-[#E86A17] text-black font-semibold' : 'text-white/60'}`}
-              >
-                {t('টেস্ট', 'Test')}
-              </button>
-            </div>
-            {gpsMode === 'simulator' && (
-              <button
-                type="button"
-                onClick={simulateWalk40m}
-                className="border border-white/20 px-2 py-0.5 text-white hover:border-[#E86A17]"
-              >
-                +40m
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Shift Finish Summary */}
-      {finishedSummary && (
-        <div className="border border-white/25 bg-[#141414] p-3 text-xs space-y-1">
-          <div className="text-[#E86A17] font-semibold">{t('ফিল্ড কাজ সম্পন্ন', 'Shift Completed')}</div>
-          <div className="text-white font-num">
-            {t('মোট দূরত্ব', 'Distance')}: {formatDist(finishedSummary.distanceM)} · {t('সময়', 'Time')}:{' '}
-            {formatDuration(finishedSummary.durationSec)} · {t('এন্ট্রি', 'Entries')}: {finishedSummary.entries}
-          </div>
-        </div>
-      )}
-
-      {lastResult && (
-        <div className="border border-[#E86A17] bg-[#16110D] p-3 text-xs space-y-1">
-          {lastResult.error && <div className="text-[#E86A17]">{lastResult.error}</div>}
-          {lastResult.queued && <div className="text-white">{t('অফলাইন কিউতে সেভ হয়েছে।', 'Saved to offline queue.')}</div>}
-          {lastResult.beneficiary && (
-            <div className="flex items-center justify-between text-white font-semibold">
-              <span>
-                {lastResult.beneficiary.full_name} — {t('সেভ হয়েছে', 'Saved')}
-              </span>
-              <span className="font-num text-[#E86A17]">P{lastResult.beneficiary.priority_score}</span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Data Entry Form (Enabled only after Start) */}
-      <form
-        onSubmit={handleSubmitBeneficiary}
-        onFocus={() => {
-          if (!formStartTimeRef.current) formStartTimeRef.current = Date.now();
-        }}
-        className={`hairline-card p-3.5 space-y-2.5 text-xs transition ${!session ? 'opacity-50' : ''}`}
-      >
-        <div className="flex items-center justify-between border-b border-white/10 pb-2">
-          <span className="text-xs font-semibold text-white">{t('তথ্য এন্ট্রি', 'Data Entry')}</span>
-          <span className="font-num text-[10px] text-[#E86A17]">
-            {session ? t('সক্রিয়', 'READY') : t('আগে শুরু করুন', 'START FIRST')}
-          </span>
-        </div>
 
         <input
           required
           disabled={!session}
           value={form.full_name}
           onChange={(e) => setForm({ ...form, full_name: e.target.value })}
-          placeholder={t('নাম *', 'Full Name *')}
-          className="w-full border border-white/15 bg-[#0A0A0A] px-3 py-2 text-sm text-white focus:border-[#E86A17] focus:outline-none"
+          placeholder={t('পরিবার প্রধানের নাম *', 'Full Name *')}
+          className="soft-input w-full px-4 py-2.5 text-sm"
         />
         <input
           required
           disabled={!session}
           value={form.father_or_husband}
           onChange={(e) => setForm({ ...form, father_or_husband: e.target.value })}
-          placeholder={t('পিতা / স্বামী *', 'Father / Husband *')}
-          className="w-full border border-white/15 bg-[#0A0A0A] px-3 py-2 text-sm text-white focus:border-[#E86A17] focus:outline-none"
+          placeholder={t('পিতা / স্বামীর নাম *', 'Father / Husband *')}
+          className="soft-input w-full px-4 py-2.5 text-sm"
         />
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2.5">
           <input
             required
             disabled={!session}
             value={form.para_village}
             onChange={(e) => setForm({ ...form, para_village: e.target.value })}
             placeholder={t('গ্রাম / পাড়া *', 'Village / Para *')}
-            className="border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white focus:border-[#E86A17] focus:outline-none"
+            className="soft-input px-3.5 py-2.5"
           />
           <input
             disabled={!session}
             value={form.holding_no}
             onChange={(e) => setForm({ ...form, holding_no: e.target.value })}
             placeholder={t('বাড়ি / হোল্ডিং', 'House / Holding')}
-            className="border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white"
+            className="soft-input px-3.5 py-2.5"
           />
           <input
             disabled={!session}
             value={form.phone}
             onChange={(e) => setForm({ ...form, phone: e.target.value })}
             placeholder={t('মোবাইল (ঐচ্ছিক)', 'Phone (Optional)')}
-            className="border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white font-num"
+            className="soft-input px-3.5 py-2.5 font-num"
           />
           <input
             disabled={!session}
             value={form.nid}
             onChange={(e) => setForm({ ...form, nid: e.target.value })}
             placeholder={t('NID (ঐচ্ছিক)', 'NID (Optional)')}
-            className="border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white font-num"
+            className="soft-input px-3.5 py-2.5 font-num"
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2.5">
           <select
             disabled={!session}
             value={form.category}
             onChange={(e) => setForm({ ...form, category: e.target.value })}
-            className="border border-white/15 bg-[#0A0A0A] px-2 py-2 text-white"
+            className="soft-input px-3 py-2.5"
           >
             {CATEGORIES.map(([bn, en]) => (
               <option key={bn} value={bn}>
@@ -724,7 +767,7 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
             disabled={!session}
             value={form.house_type}
             onChange={(e) => setForm({ ...form, house_type: e.target.value })}
-            className="border border-white/15 bg-[#0A0A0A] px-2 py-2 text-white"
+            className="soft-input px-3 py-2.5"
           >
             {HOUSE_TYPES.map(([bn, en]) => (
               <option key={bn} value={bn}>
@@ -736,7 +779,7 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
             disabled={!session}
             value={form.earner_status}
             onChange={(e) => setForm({ ...form, earner_status: e.target.value })}
-            className="border border-white/15 bg-[#0A0A0A] px-2 py-2 text-white"
+            className="soft-input px-3 py-2.5"
           >
             <option value="none">{t('উপার্জনক্ষম: কেউ নেই', 'Earner: None')}</option>
             <option value="day_laborer">{t('দিনমজুর', 'Day Laborer')}</option>
@@ -747,7 +790,7 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
             disabled={!session}
             value={form.land_status}
             onChange={(e) => setForm({ ...form, land_status: e.target.value })}
-            className="border border-white/15 bg-[#0A0A0A] px-2 py-2 text-white"
+            className="soft-input px-3 py-2.5"
           >
             <option value="landless">{t('ভূমিহীন', 'Landless')}</option>
             <option value="homestead_only">{t('শুধু ভিটে', 'Homestead Only')}</option>
@@ -755,13 +798,14 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
           </select>
         </div>
 
-        <div className="border-t border-white/10 pt-2.5 space-y-2">
-          <div className="text-[11px] text-[#E86A17]">{t('সরকারি সহায়তা', 'Government Aid')}</div>
+        {/* Government Aid Status */}
+        <div className="rounded-2xl bg-[#F4F6FA] p-3 space-y-2">
+          <div className="text-[11px] font-bold text-[#1C1C2B]">{t('সরকারি সহায়তা ইতিহাস', 'Government Aid History')}</div>
           <select
             disabled={!session}
             value={form.govt_aid_status}
             onChange={(e) => setForm({ ...form, govt_aid_status: e.target.value as GovtAidStatus })}
-            className="w-full border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white"
+            className="w-full rounded-xl bg-white px-3 py-2.5 text-[#1C1C2B] focus:outline-none"
           >
             <option value="never">{t('কখনো পাননি', 'Never received')}</option>
             <option value="transferred">{t('আগে পেতেন · অন্যের নামে ট্রান্সফার/বাদ', 'Previously received · Transferred/Dropped')}</option>
@@ -771,12 +815,12 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
           </select>
 
           {form.govt_aid_status !== 'never' && form.govt_aid_status !== 'unknown' && (
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <select
                 disabled={!session}
                 value={form.govt_aid_program}
                 onChange={(e) => setForm({ ...form, govt_aid_program: e.target.value })}
-                className="w-full border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white"
+                className="w-full rounded-xl bg-white px-3 py-2 text-[#1C1C2B] focus:outline-none"
               >
                 <option value="">{t('ভাতা / কার্ড', 'Program / Card')}</option>
                 {GOVT_AID_PROGRAMS.map(([bn, en]) => (
@@ -790,21 +834,22 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
                 value={form.govt_aid_detail}
                 onChange={(e) => setForm({ ...form, govt_aid_detail: e.target.value })}
                 placeholder={t('সংক্ষিপ্ত বিবরণ', 'Short details')}
-                className="w-full border border-white/15 bg-[#0A0A0A] px-2.5 py-2 text-white"
+                className="w-full rounded-xl bg-white px-3 py-2 text-[#1C1C2B] focus:outline-none"
               />
             </div>
           )}
         </div>
 
-        <div className="border-t border-white/10 pt-2.5 space-y-2">
+        {/* Live Photo */}
+        <div className="space-y-2">
           {cameraOpen && (
             <div className="space-y-2">
-              <video ref={videoRef} playsInline muted className="w-full border border-[#E86A17]" />
+              <video ref={videoRef} playsInline muted className="w-full rounded-2xl border-2 border-[#1C1C2B]" />
               <div className="grid grid-cols-2 gap-2">
-                <button type="button" onClick={captureFromCamera} className="btn-white py-2">
-                  {t('তুলুন', 'Capture')}
+                <button type="button" onClick={captureFromCamera} className="btn-ink-pill py-2.5">
+                  {t('ছবি তুলুন', 'Capture')}
                 </button>
-                <button type="button" onClick={closeCamera} className="border border-white/20 py-2 text-white">
+                <button type="button" onClick={closeCamera} className="rounded-full bg-[#EEF0F5] py-2.5 font-bold text-[#1C1C2B]">
                   {t('বাতিল', 'Cancel')}
                 </button>
               </div>
@@ -813,34 +858,34 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
 
           {housePhoto ? (
             <div className="space-y-1.5">
-              <img src={housePhoto} alt={t('বাড়ির ছবি', 'House')} className="w-full border border-white/20" />
+              <img src={housePhoto} alt={t('বাড়ির ছবি', 'House')} className="w-full rounded-2xl shadow-card" />
               <button
                 type="button"
                 onClick={() => {
                   setHousePhoto(null);
                   setPhotoMeta(null);
                 }}
-                className="text-[11px] text-[#E86A17]"
+                className="text-xs font-bold text-red-600"
               >
-                {t('আবার তুলুন', 'Retake')}
+                {t('আবার তুলুন', 'Retake Photo')}
               </button>
             </div>
           ) : (
             !cameraOpen && (
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   disabled={!session}
                   onClick={openCamera}
-                  className="border border-white/20 py-2 text-white hover:border-[#E86A17] flex items-center justify-center gap-1.5"
+                  className="rounded-2xl bg-[#1C1C2B] py-2.5 text-white font-semibold flex items-center justify-center gap-1.5 disabled:opacity-45"
                 >
-                  <Camera className="h-3.5 w-3.5 text-[#E86A17]" /> {t('ক্যামেরা', 'Camera')}
+                  <Camera className="h-4 w-4 text-[#FFD52E]" /> {t('লাইভ ক্যামেরা', 'Live Camera')}
                 </button>
                 <button
                   type="button"
                   disabled={!session}
                   onClick={takeDemoHousePhoto}
-                  className="border border-white/15 py-2 text-white/75 hover:border-white"
+                  className="rounded-2xl bg-[#F4F6FA] py-2.5 font-bold text-[#1C1C2B] hover:bg-[#FFD52E] transition disabled:opacity-45"
                 >
                   {t('ডেমো ছবি', 'Demo Photo')}
                 </button>
@@ -849,23 +894,24 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
           )}
         </div>
 
-        <label className="flex items-center gap-2 text-[11px] text-white/75 pt-1 cursor-pointer">
+        <label className="flex items-center gap-2 text-xs text-[#6B6E80] pt-1 cursor-pointer">
           <input
             type="checkbox"
             disabled={!session}
             checked={form.collector_declaration}
             onChange={(e) => setForm({ ...form, collector_declaration: e.target.checked })}
-            className="accent-[#E86A17]"
+            className="h-4 w-4 accent-[#1C1C2B] rounded"
           />
-          <span>{t('সরেজমিনে উপস্থিত ও নিরপেক্ষ', 'Visited on-site & impartial')}</span>
+          <span>{t('আমি সরেজমিনে উপস্থিত হয়ে নিরপেক্ষ তথ্য সংগ্রহ করেছি', 'Visited on-site & collected impartially')}</span>
         </label>
 
         <button
           type="submit"
           disabled={submitting || !session || !currentPos}
-          className="w-full btn-white py-2.5 text-sm flex items-center justify-center gap-2"
+          className="w-full btn-ink-pill py-3.5 text-sm flex items-center justify-center gap-2"
         >
-          {submitting ? t('সেভ হচ্ছে...', 'Saving...') : t('সাবমিট', 'Submit')} <ArrowRight className="h-4 w-4" />
+          {submitting ? t('সেভ হচ্ছে...', 'Saving...') : t('তথ্য সাবমিট করুন', 'Submit Entry')}{' '}
+          <ArrowRight className="h-4 w-4 text-[#FFD52E]" />
         </button>
       </form>
     </div>

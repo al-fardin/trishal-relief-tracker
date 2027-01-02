@@ -1,4 +1,4 @@
-import { LogOut } from 'lucide-react';
+import { LogOut, MapPin } from 'lucide-react';
 import { useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthGate } from './components/AuthGate';
@@ -52,37 +52,35 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0A0A0A] text-[#F2F2F2] flex flex-col">
-      {/* Clean Editorial Header */}
-      <header className="sticky top-0 z-50 border-b border-white/15 bg-[#0A0A0A]/95 backdrop-blur">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-5 h-12 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="h-2 w-2 bg-[#E86A17] shrink-0" />
-            <span
-              className={`truncate ${
-                lang === 'en'
-                  ? 'font-geo text-sm sm:text-base font-medium tracking-tight text-white uppercase'
-                  : 'text-base sm:text-lg font-bold text-white'
-              }`}
-            >
-              {t('ত্রিশাল সহায়তা জরিপ', 'TRISHAL SURVEY')}
-            </span>
+    <div className="min-h-screen bg-[#EEF0F5] text-[#1C1C2B] flex flex-col">
+      {/* Clean Light Minimalist Top Bar */}
+      <header className="sticky top-0 z-50 bg-[#EEF0F5]/90 backdrop-blur-md">
+        <div className="max-w-[1520px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="ink-icon-tile h-10 w-10 shrink-0">
+              <MapPin className="h-5 w-5 text-[#FFD52E]" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-lg font-extrabold text-[#1C1C2B] leading-tight truncate">
+                {t('ত্রিশাল সহায়তা জরিপ', 'Trishal Survey')}
+              </h1>
+              {auth && (
+                <div className="text-[11px] font-medium text-[#8A8D9F] truncate">
+                  {auth.user.role === 'admin' ? t('অ্যাডমিন প্যানেল', 'Admin Panel') : t('ফিল্ড ডাটা এন্ট্রি', 'Field Entry')} ·{' '}
+                  {auth.user.name}
+                </div>
+              )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            {auth && (
-              <span className="hidden sm:inline-block border border-white/15 px-2 py-0.5 text-[10px] text-[#E86A17]">
-                {auth.user.role === 'admin' ? t('অ্যাডমিন', 'ADMIN') : t('কর্মী', 'WORKER')} · {auth.user.name}
-              </span>
-            )}
-
-            {/* BN | EN Toggle */}
-            <div className="flex border border-white/20 text-[10px] font-geo">
+          <div className="flex items-center gap-2 shrink-0">
+            {/* BN | EN Soft Capsule Switcher */}
+            <div className="flex rounded-full bg-white p-1 shadow-card text-[11px] font-bold">
               <button
                 type="button"
                 onClick={() => setLang('bn')}
-                className={`px-2 py-1 transition ${
-                  lang === 'bn' ? 'bg-white text-black font-semibold' : 'text-white/60 hover:text-white'
+                className={`rounded-full px-3 py-1 transition ${
+                  lang === 'bn' ? 'bg-[#1C1C2B] text-white' : 'text-[#8A8D9F] hover:text-[#1C1C2B]'
                 }`}
               >
                 বাংলা
@@ -90,8 +88,8 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setLang('en')}
-                className={`px-2 py-1 transition ${
-                  lang === 'en' ? 'bg-white text-black font-semibold' : 'text-white/60 hover:text-white'
+                className={`rounded-full px-3 py-1 transition ${
+                  lang === 'en' ? 'bg-[#1C1C2B] text-white' : 'text-[#8A8D9F] hover:text-[#1C1C2B]'
                 }`}
               >
                 EN
@@ -103,9 +101,9 @@ export function App() {
                 type="button"
                 onClick={handleLogout}
                 title={t('লগআউট', 'Logout')}
-                className="border border-white/20 p-1.5 text-white/75 hover:border-[#E86A17] hover:text-white"
+                className="flex h-9 w-9 items-center justify-center rounded-2xl bg-[#1C1C2B] text-white shadow-card hover:bg-[#2B2B40] transition"
               >
-                <LogOut className="h-3.5 w-3.5" />
+                <LogOut className="h-4 w-4" />
               </button>
             )}
           </div>

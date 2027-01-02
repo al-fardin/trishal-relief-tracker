@@ -4,15 +4,21 @@ export default {
   theme: {
     extend: {
       colors: {
-        obsidian: '#0A0A0A',
-        carbon: '#121212',
-        graphite: '#191919',
-        signal: '#E86A17'
+        mist: '#EEF0F5',
+        ink: '#1C1C2B',
+        inkSoft: '#2B2B3F',
+        sun: '#FFD52E',
+        ash: '#8A8D9F'
       },
       fontFamily: {
-        sans: ['"Times New Roman"', '"Tiro Bangla"', '"Noto Serif Bengali"', 'Times', 'Georgia', 'serif'],
-        display: ['"Space Grotesk"', '"Helvetica Neue"', 'Arial', 'sans-serif'],
-        bn: ['"Times New Roman"', '"Tiro Bangla"', '"Noto Serif Bengali"', 'Times', 'Georgia', 'serif']
+        sans: ['"Plus Jakarta Sans"', '"Hind Siliguri"', 'system-ui', 'sans-serif'],
+        display: ['"Plus Jakarta Sans"', '"Hind Siliguri"', 'system-ui', 'sans-serif'],
+        bn: ['"Hind Siliguri"', '"Plus Jakarta Sans"', 'system-ui', 'sans-serif']
+      },
+      boxShadow: {
+        soft: '0 10px 30px rgba(28, 28, 43, 0.07)',
+        pill: '0 12px 28px rgba(28, 28, 43, 0.22)',
+        card: '0 6px 20px rgba(28, 28, 43, 0.055)'
       }
     }
   },

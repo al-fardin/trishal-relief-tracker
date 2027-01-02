@@ -155,8 +155,10 @@ class ApiService {
     await _request('PATCH', '/api/admin/promote/$id', body: {'role': role});
   }
 
-  static Future<List<SessionModel>> getSessions() async {
-    final data = await _request('GET', '/api/sessions');
+  static Future<List<SessionModel>> getSessions({String? workerId}) async {
+    final q = <String, String>{};
+    if (workerId != null && workerId.isNotEmpty) q['worker_id'] = workerId;
+    final data = await _request('GET', '/api/sessions', query: q.isEmpty ? null : q);
     return (data['sessions'] as List<dynamic>? ?? [])
         .map((e) => SessionModel.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();

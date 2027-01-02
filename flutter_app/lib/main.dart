@@ -75,10 +75,12 @@ class _HomeShellState extends State<HomeShell> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          backgroundColor: AppColors.carbon,
+          backgroundColor: AppColors.ink,
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
           content: Text(
             widget.lang.t('সর্বশেষ সংস্করণ (v$ver) ইনস্টল আছে।', 'Already on latest version (v$ver).'),
-            style: AppTheme.bn(12),
+            style: AppTheme.bn(12, color: AppColors.pureWhite),
           ),
         ),
       );
@@ -135,12 +137,9 @@ class _HomeShellState extends State<HomeShell> {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: AppColors.carbon,
-        shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.zero,
-          side: BorderSide(color: AppColors.borderStrong),
-        ),
-        title: Text(widget.lang.t('সার্ভার URL', 'Server URL'), style: AppTheme.bn(15, weight: FontWeight.w700)),
+        backgroundColor: AppColors.pureWhite,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        title: Text(widget.lang.t('সার্ভার URL ও আপডেট', 'Server URL & Update'), style: AppTheme.bn(16, weight: FontWeight.w700)),
         content: TextField(controller: ctrl, decoration: const InputDecoration(hintText: 'https://...onrender.com')),
         actions: [
           TextButton(
@@ -148,9 +147,12 @@ class _HomeShellState extends State<HomeShell> {
               Navigator.pop(ctx);
               _checkForLiveUpdate(silent: false);
             },
-            child: Text(widget.lang.t('আপডেট চেক', 'Check Update'), style: const TextStyle(color: AppColors.signal)),
+            child: Text(widget.lang.t('আপডেট চেক', 'Check Update'), style: AppTheme.bn(12, weight: FontWeight.w700, color: AppColors.ink)),
           ),
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(widget.lang.t('বাতিল', 'Cancel'))),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(widget.lang.t('বাতিল', 'Cancel'), style: AppTheme.bn(12, color: AppColors.ash)),
+          ),
           ElevatedButton(
             onPressed: () async {
               await AppConfig.setBaseUrl(ctrl.text);
@@ -168,73 +170,96 @@ class _HomeShellState extends State<HomeShell> {
   Widget build(BuildContext context) {
     final l = widget.lang;
     return Scaffold(
+      backgroundColor: AppColors.mist,
       appBar: PreferredSize(
-        preferredSize: const Size.fromHeight(48),
-        child: Container(
-          decoration: const BoxDecoration(
-            color: AppColors.obsidian,
-            border: Border(bottom: BorderSide(color: AppColors.hairline)),
-          ),
-          child: SafeArea(
-            bottom: false,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Row(
-                children: [
-                  Container(width: 7, height: 7, color: AppColors.signal),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: GestureDetector(
-                      onLongPress: _openServerDialog,
-                      child: Text(
-                        l.t('ত্রিশাল সহায়তা জরিপ', 'TRISHAL SURVEY'),
-                        overflow: TextOverflow.ellipsis,
-                        style: l.isBn
-                            ? AppTheme.bn(15, weight: FontWeight.w700)
-                            : AppTheme.geo(14, weight: FontWeight.w600, letterSpacing: 0.4),
-                      ),
-                    ),
+        preferredSize: const Size.fromHeight(62),
+        child: SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+            child: Row(
+              children: [
+                GestureDetector(
+                  onLongPress: _openServerDialog,
+                  child: const InkIconTile(
+                    icon: Icons.location_on_rounded,
+                    size: 38,
+                    iconSize: 19,
+                    bg: AppColors.ink,
+                    fg: AppColors.sun,
                   ),
-                  if (_user != null) ...[
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(border: Border.all(color: AppColors.hairline)),
-                      child: Text(
-                        _user!.role == 'admin' ? l.t('অ্যাডমিন', 'ADMIN') : l.t('কর্মী', 'USER'),
-                        style: AppTheme.geo(9, color: AppColors.signal),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  // BN | EN Toggle
-                  Container(
-                    decoration: BoxDecoration(border: Border.all(color: AppColors.borderStrong)),
-                    child: Row(
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GestureDetector(
+                    onLongPress: _openServerDialog,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        _langBtn('bn', 'বাংলা'),
-                        _langBtn('en', 'EN'),
+                        Text(
+                          l.t('ত্রিশাল সহায়তা জরিপ', 'TRISHAL SURVEY'),
+                          overflow: TextOverflow.ellipsis,
+                          style: l.isBn
+                              ? AppTheme.bn(15, weight: FontWeight.w700)
+                              : AppTheme.geo(14, weight: FontWeight.w700),
+                        ),
+                        if (_user != null)
+                          Text(
+                            _user!.role == 'admin'
+                                ? '${l.t('অ্যাডমিন প্যানেল', 'Admin Panel')} · ${_user!.name}'
+                                : '${l.t('ফিল্ড কর্মী', 'Field User')} · ${_user!.name}',
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.bn(11, color: AppColors.ash),
+                          ),
                       ],
                     ),
                   ),
-                  if (_user != null) ...[
-                    const SizedBox(width: 6),
-                    InkWell(
-                      onTap: _logout,
-                      child: Container(
-                        padding: const EdgeInsets.all(5),
-                        decoration: BoxDecoration(border: Border.all(color: AppColors.hairline)),
-                        child: const Icon(Icons.logout, size: 15, color: AppColors.white),
+                ),
+                // BN | EN Capsule Pill Toggle
+                Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: AppColors.pureWhite,
+                    borderRadius: BorderRadius.circular(99),
+                    boxShadow: const [
+                      BoxShadow(color: Color(0x0F1C1C2B), blurRadius: 10, offset: Offset(0, 3)),
+                    ],
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _langBtn('bn', 'বাংলা'),
+                      _langBtn('en', 'EN'),
+                    ],
+                  ),
+                ),
+                if (_user != null) ...[
+                  const SizedBox(width: 8),
+                  InkWell(
+                    onTap: _logout,
+                    borderRadius: BorderRadius.circular(14),
+                    child: Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: AppColors.pureWhite,
+                        borderRadius: BorderRadius.circular(14),
+                        boxShadow: const [
+                          BoxShadow(color: Color(0x0F1C1C2B), blurRadius: 10, offset: Offset(0, 3)),
+                        ],
                       ),
+                      child: const Icon(Icons.logout_rounded, size: 17, color: AppColors.ink),
                     ),
-                  ],
+                  ),
                 ],
-              ),
+              ],
             ),
           ),
         ),
       ),
       body: _restoring
-          ? const Center(child: CircularProgressIndicator(color: AppColors.signal, strokeWidth: 1.8))
+          ? const Center(child: CircularProgressIndicator(color: AppColors.ink, strokeWidth: 2.2))
           : _user == null
               ? AuthScreen(lang: l, onAuthenticated: _handleAuthenticated)
               : (_user!.role == 'admin'
@@ -247,12 +272,21 @@ class _HomeShellState extends State<HomeShell> {
     final active = widget.lang.lang == code;
     return InkWell(
       onTap: () => widget.lang.setLang(code),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-        color: active ? AppColors.pureWhite : Colors.transparent,
+      borderRadius: BorderRadius.circular(99),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: active ? AppColors.ink : Colors.transparent,
+          borderRadius: BorderRadius.circular(99),
+        ),
         child: Text(
           label,
-          style: AppTheme.geo(10, weight: active ? FontWeight.w700 : FontWeight.w400, color: active ? AppColors.obsidian : AppColors.muted),
+          style: AppTheme.geo(
+            10,
+            weight: active ? FontWeight.w700 : FontWeight.w500,
+            color: active ? AppColors.pureWhite : AppColors.ash,
+          ),
         ),
       ),
     );

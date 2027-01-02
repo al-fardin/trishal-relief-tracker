@@ -1,7 +1,7 @@
 name: trishal_survey
 description: Trishal Upazila Relief Survey, Real-Time Pathway Tracking & Anti-Fraud Flutter App
 publish_to: 'none'
-version: 1.2.0+3
+version: 1.3.0+4
 
 environment:
   sdk: ^3.5.0

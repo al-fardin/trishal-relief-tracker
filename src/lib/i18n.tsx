@@ -91,3 +91,6 @@ export function useLang() {
   if (!ctx) throw new Error('useLang must be used inside LanguageProvider');
   return ctx;
 }
+
+export const I18nProvider = LanguageProvider;
+export const useI18n = useLang;

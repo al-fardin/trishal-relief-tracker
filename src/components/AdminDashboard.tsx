@@ -1,42 +1,60 @@
+import React, { useCallback, useEffect, useState } from 'react';
 import {
-  AlertTriangle,
-  ArrowRight,
-  ChevronRight,
-  Crosshair,
+  Building2,
+  Check,
+  CheckCircle2,
   Download,
+  ExternalLink,
   FileText,
-  Footprints,
   History,
+  KeyRound,
   List,
   Map as MapIcon,
   MapPin,
   Navigation,
-  Printer,
-  Radio,
+  Plus,
   RefreshCw,
   Search,
-  ShieldCheck,
+  Shield,
+  Trash2,
+  UserCheck,
+  UserPlus,
   Users,
   X
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, createRealtimeSocket } from '../lib/api';
-import { formatTimeBn } from '../lib/geo';
-import { useLang } from '../lib/i18n';
+import { api, createRealtimeSocket, getActiveWorkspaceOverride, setActiveWorkspaceOverride } from '../lib/api';
+import { useI18n } from '../lib/i18n';
 import type {
+  ActivePasswordReset,
   Area,
   AuditLog,
+  AuthUser,
   Beneficiary,
   DashboardStats,
+  EmailGrant,
   FieldSession,
   LocationPoint,
   PublicReportResponse,
-  Worker
+  Worker,
+  WorkspaceSummary
 } from '../types';
 import { AdminMap } from './AdminMap';
 
-export function AdminDashboard() {
-  const { lang, t, areaName, wardLabel, aidLabel, statusLabel, formatDist } = useLang();
+type Tab = 'map' | 'list' | 'report' | 'team' | 'super' | 'audit';
+
+interface Props {
+  user: AuthUser;
+  onRefreshUser?: () => void;
+}
+
+export function AdminDashboard({ user }: Props) {
+  const { t, areaName, wardLabel, formatDist } = useI18n();
+
+  const isSuper = user.role === 'super_admin';
+  const canManageSubAdmins = user.role === 'super_admin' || user.role === 'admin';
+
+  const [tab, setTab] = useState<Tab>('map');
+  const [activeWsId, setActiveWsId] = useState<string>(getActiveWorkspaceOverride() || user.workspace_id || 'ws-master');
 
   const [areas, setAreas] = useState<Area[]>([]);
   const [workers, setWorkers] = useState<Worker[]>([]);
@@ -45,420 +63,349 @@ export function AdminDashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [publicReport, setPublicReport] = useState<PublicReportResponse | null>(null);
-  const [pendingAdmins, setPendingAdmins] = useState<Worker[]>([]);
-  const [approvedAdmins, setApprovedAdmins] = useState<Worker[]>([]);
 
-  const [activeTab, setActiveTab] = useState<'map' | 'list' | 'public' | 'workers' | 'audit'>('map');
-  const [wsConnected, setWsConnected] = useState(false);
+  // Team & RBAC state
+  const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceSummary | null>(null);
+  const [subAdmins, setSubAdmins] = useState<EmailGrant[]>([]);
+  const [workerGrants, setWorkerGrants] = useState<EmailGrant[]>([]);
+  const [wsResets, setWsResets] = useState<ActivePasswordReset[]>([]);
+
+  // Super Admin ONLY state
+  const [allWorkspaces, setAllWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const [adminGrants, setAdminGrants] = useState<EmailGrant[]>([]);
+  const [superResets, setSuperResets] = useState<ActivePasswordReset[]>([]);
 
   // Filters
   const [areaFilter, setAreaFilter] = useState('all');
   const [wardFilter, setWardFilter] = useState('all');
-  const [workerFilter, setWorkerFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
-  const [govtAidFilter, setGovtAidFilter] = useState('all');
-  const [searchQuery, setSearchQuery] = useState('');
+  const [search, setSearch] = useState('');
 
-  // Map selection, Popup modal, Visit navigation & Pathway
+  // Map + Popup + Visit Navigation
   const [selectedBeneficiary, setSelectedBeneficiary] = useState<Beneficiary | null>(null);
   const [popupOpen, setPopupOpen] = useState(false);
   const [visitTarget, setVisitTarget] = useState<Beneficiary | null>(null);
+  const [focusTarget, setFocusTarget] = useState<{ lat: number; lng: number; zoom: number; ts: number } | null>(null);
   const [pathwaySession, setPathwaySession] = useState<FieldSession | null>(null);
   const [pathwayPoints, setPathwayPoints] = useState<LocationPoint[]>([]);
-  const [zoomTarget, setZoomTarget] = useState<{ lat: number; lng: number; zoom: number; ts: number } | null>(null);
   const [adminNote, setAdminNote] = useState('');
-  const [verifying, setVerifying] = useState(false);
+  const [wsLive, setWsLive] = useState(false);
 
-  // New worker form
-  const [newWorker, setNewWorker] = useState({
-    name: '',
-    phone: '',
-    pin: '1234',
-    assigned_area_id: 'trishal-pourashava',
-    assigned_ward_no: 1,
-    home_lat: '24.5765',
-    home_lng: '90.3930',
-    home_label: ''
-  });
-  const [workerMsg, setWorkerMsg] = useState('');
+  // Forms: Super Admin Grant Admin
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminWsName, setNewAdminWsName] = useState('');
+  const [newAdminNote, setNewAdminNote] = useState('');
 
-  const selectedFilterArea = useMemo(
-    () => (areaFilter === 'all' ? null : areas.find((a) => a.id === areaFilter) || null),
-    [areas, areaFilter]
-  );
+  // Forms: Workspace Sub-Admin & Worker Grants
+  const [newSubEmail, setNewSubEmail] = useState('');
+  const [newSubNote, setNewSubNote] = useState('');
+  const [newWorkerEmail, setNewWorkerEmail] = useState('');
+  const [newWorkerArea, setNewWorkerArea] = useState('trishal-pourashava');
+  const [newWorkerWard, setNewWorkerWard] = useState(1);
+  const [newWorkerNote, setNewWorkerNote] = useState('');
 
-  const filterWards = useMemo(() => {
-    if (!selectedFilterArea) return [];
-    return Array.from({ length: selectedFilterArea.wards }, (_, i) => i + 1);
-  }, [selectedFilterArea]);
+  const [busyAction, setBusyAction] = useState(false);
+  const [actionToast, setActionToast] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const newWorkerArea = useMemo(
-    () => areas.find((a) => a.id === newWorker.assigned_area_id) || null,
-    [areas, newWorker.assigned_area_id]
-  );
+  const selectedFilterArea = areas.find((a) => a.id === areaFilter);
+  const newWorkerAreaObj = areas.find((a) => a.id === newWorkerArea);
 
-  const newWorkerWards = useMemo(
-    () => Array.from({ length: newWorkerArea?.wards || 9 }, (_, i) => i + 1),
-    [newWorkerArea]
-  );
+  const showToast = (ok: boolean, text: string) => {
+    setActionToast({ ok, text });
+    window.setTimeout(() => setActionToast(null), 4500);
+  };
 
   const loadAll = useCallback(async () => {
     try {
-      const [areasRes, workersRes, benRes, sessRes, statsRes, adminReqRes] = await Promise.all([
+      const qs: Record<string, string> = {};
+      if (areaFilter !== 'all') qs.area_id = areaFilter;
+      if (wardFilter !== 'all') qs.ward_no = wardFilter;
+      if (statusFilter !== 'all') qs.status = statusFilter;
+      if (search.trim()) qs.search = search.trim();
+
+      const tasks: Promise<any>[] = [
         api.getAreas(),
         api.getWorkers(),
-        api.getBeneficiaries({
-          area_id: areaFilter,
-          ward_no: wardFilter,
-          worker_id: workerFilter,
-          status: statusFilter,
-          govt_aid: govtAidFilter,
-          search: searchQuery
-        }),
+        api.getBeneficiaries(qs),
         api.getSessions(),
         api.getStats(),
-        api.getAdminRequests()
-      ]);
-      setAreas(areasRes.areas);
-      setWorkers(workersRes.workers);
-      setBeneficiaries(benRes.beneficiaries);
-      setSessions(sessRes.sessions);
-      setStats(statsRes);
-      setPendingAdmins(adminReqRes.pending);
-      setApprovedAdmins(adminReqRes.admins);
+        api.getWorkspaceMembers()
+      ];
+      if (isSuper) tasks.push(api.getSuperOverview());
 
-      if (!pathwaySession && sessRes.sessions.length > 0) {
-        const latest = sessRes.sessions[0];
-        const pathRes = await api.getSessionPathway(latest.id);
-        setPathwaySession(pathRes.session);
-        setPathwayPoints(pathRes.points);
+      const results = await Promise.all(tasks);
+      setAreas(results[0].areas);
+      setWorkers(results[1].workers);
+      setBeneficiaries(results[2].beneficiaries);
+      setSessions(results[3].sessions);
+      setStats(results[4]);
+      setWorkspaceInfo(results[5].workspace);
+      setSubAdmins(results[5].sub_admins || []);
+      setWorkerGrants(results[5].workers || []);
+      setWsResets(results[5].active_resets || []);
+
+      if (isSuper && results[6]) {
+        setAllWorkspaces(results[6].workspaces || []);
+        setAdminGrants(results[6].admin_grants || []);
+        setSuperResets(results[6].active_resets || []);
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      showToast(false, err.message);
     }
-  }, [areaFilter, wardFilter, workerFilter, statusFilter, govtAidFilter, searchQuery, pathwaySession]);
+  }, [areaFilter, wardFilter, statusFilter, search, isSuper, activeWsId]);
 
   useEffect(() => {
     loadAll();
-  }, [areaFilter, wardFilter, workerFilter, statusFilter, govtAidFilter, searchQuery]);
-
-  useEffect(() => {
-    if (activeTab === 'public') {
-      api.getPublicReport({ area_id: areaFilter, ward_no: wardFilter }).then(setPublicReport).catch(() => {});
-    }
-    if (activeTab === 'audit') {
-      api.getAuditLogs().then((r) => setAuditLogs(r.logs)).catch(() => {});
-    }
-  }, [activeTab, areaFilter, wardFilter]);
-
-  useEffect(() => {
-    const cleanup = createRealtimeSocket((event) => {
-      if (event.type === 'CONNECTED') {
-        setWsConnected(true);
-        return;
-      }
-      if (event.type === 'WORKER_LOCATION') {
-        const pt = event.payload;
-        setWorkers((prev) =>
-          prev.map((w) =>
-            w.id === pt.worker_id
-              ? {
-                  ...w,
-                  last_lat: pt.lat,
-                  last_lng: pt.lng,
-                  last_accuracy: pt.accuracy,
-                  last_seen_at: pt.recorded_at,
-                  active_session_id: pt.session_id
-                }
-              : w
-          )
-        );
-        setPathwaySession((curr) => {
-          if (curr && curr.id === pt.session_id) {
-            setPathwayPoints((pts) => [...pts, pt]);
-            return {
-              ...curr,
-              total_distance_m: (curr.total_distance_m || 0) + (pt.segment_distance_m || 0),
-              points_count: (curr.points_count || 0) + 1
-            };
-          }
-          return curr;
-        });
-      }
-      if (event.type === 'SESSION_STARTED') {
-        const { session } = event.payload;
-        loadAll();
-        api.getSessionPathway(session.id).then((res) => {
-          setPathwaySession(res.session);
-          setPathwayPoints(res.points);
-        });
-      }
-      if (event.type === 'SESSION_ENDED') {
-        loadAll();
-      }
-      if (event.type === 'NEW_SUBMISSION') {
-        const b: Beneficiary = event.payload;
-        setBeneficiaries((prev) => [b, ...prev.filter((item) => item.id !== b.id)]);
-        api.getStats().then(setStats).catch(() => {});
-        api.getSessions().then((r) => setSessions(r.sessions)).catch(() => {});
-      }
-      if (event.type === 'SUBMISSION_VERIFIED') {
-        const updated: Beneficiary = event.payload;
-        setBeneficiaries((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
-        setSelectedBeneficiary((curr) => (curr?.id === updated.id ? updated : curr));
-        api.getStats().then(setStats).catch(() => {});
-      }
-      if (event.type === 'WORKER_CREATED' || event.type === 'WORKER_UPDATED') {
-        api.getWorkers().then((r) => setWorkers(r.workers)).catch(() => {});
-      }
-      if (event.type === 'ADMIN_REQUESTED' || event.type === 'ADMIN_REQUEST_UPDATED') {
-        api
-          .getAdminRequests()
-          .then((r) => {
-            setPendingAdmins(r.pending);
-            setApprovedAdmins(r.admins);
-          })
-          .catch(() => {});
-        api.getWorkers().then((r) => setWorkers(r.workers)).catch(() => {});
-      }
-      if (event.type === 'AREA_UPDATED') {
-        api.getAreas().then((r) => setAreas(r.areas)).catch(() => {});
-      }
-    });
-    return cleanup;
   }, [loadAll]);
 
-  const loadPathway = async (sessionId: string) => {
+  useEffect(() => {
+    if (tab === 'audit') {
+      api.getAuditLogs().then((r) => setAuditLogs(r.logs)).catch(() => {});
+    }
+    if (tab === 'report') {
+      const qs: Record<string, string> = {};
+      if (areaFilter !== 'all') qs.area_id = areaFilter;
+      if (wardFilter !== 'all') qs.ward_no = wardFilter;
+      api.getPublicReport(qs).then(setPublicReport).catch(() => {});
+    }
+  }, [tab, areaFilter, wardFilter, activeWsId]);
+
+  useEffect(() => {
+    const close = createRealtimeSocket((ev) => {
+      if (ev.type === 'CONNECTED') setWsLive(true);
+      if (
+        [
+          'WORKER_LOCATION',
+          'NEW_SUBMISSION',
+          'SUBMISSION_VERIFIED',
+          'SESSION_STARTED',
+          'SESSION_ENDED',
+          'WORKSPACE_UPDATED',
+          'AREA_UPDATED'
+        ].includes(ev.type)
+      ) {
+        loadAll();
+      }
+    });
+    return close;
+  }, [loadAll, activeWsId]);
+
+  async function openPathway(sessionId: string) {
     try {
       const res = await api.getSessionPathway(sessionId);
       setPathwaySession(res.session);
       setPathwayPoints(res.points);
-      if (res.points.length > 0) {
-        const last = res.points[res.points.length - 1];
-        setZoomTarget({ lat: last.lat, lng: last.lng, zoom: 17, ts: Date.now() });
-      }
     } catch {
       // ignore
     }
-  };
+  }
 
-  // Click any map location pin -> opens clean Beneficiary Details Popup!
-  const handleSelectBeneficiary = async (b: Beneficiary) => {
+  function handlePinClick(b: Beneficiary) {
     setSelectedBeneficiary(b);
     setAdminNote(b.admin_note || '');
     setPopupOpen(true);
-    setZoomTarget({ lat: b.lat, lng: b.lng, zoom: 19, ts: Date.now() });
     if (b.session_id && pathwaySession?.id !== b.session_id) {
-      try {
-        const res = await api.getSessionPathway(b.session_id);
-        setPathwaySession(res.session);
-        setPathwayPoints(res.points);
-      } catch {
-        // ignore
-      }
+      openPathway(b.session_id);
     }
-  };
+  }
 
-  const handleStartVisit = (b: Beneficiary) => {
+  function handleStartVisit(b: Beneficiary) {
     setPopupOpen(false);
-    setActiveTab('map');
+    setTab('map');
+    setSelectedBeneficiary(b);
     setVisitTarget(b);
-  };
+  }
 
-  const handleVerify = async (status: 'approved' | 'flagged' | 'rejected') => {
+  async function handleVerify(status: 'approved' | 'flagged' | 'rejected') {
     if (!selectedBeneficiary) return;
-    setVerifying(true);
-    try {
-      const res = await api.verifyBeneficiary(selectedBeneficiary.id, status, adminNote);
-      setSelectedBeneficiary(res.beneficiary);
-    } finally {
-      setVerifying(false);
-    }
-  };
+    await api.verifyBeneficiary(selectedBeneficiary.id, status, adminNote);
+    setPopupOpen(false);
+    loadAll();
+  }
 
-  const handlePeerVerify = async () => {
+  async function handlePeerVerify() {
     if (!selectedBeneficiary) return;
-    setVerifying(true);
-    try {
-      const res = await api.peerVerifyBeneficiary(
-        selectedBeneficiary.id,
-        !selectedBeneficiary.peer_verified,
-        t('অ্যাডমিন ক্রস-চেক', 'Admin Cross-Check'),
-        adminNote || t('সরেজমিন যাচাইকৃত', 'Field cross-checked')
-      );
-      setSelectedBeneficiary(res.beneficiary);
-    } finally {
-      setVerifying(false);
-    }
-  };
+    await api.peerVerifyBeneficiary(selectedBeneficiary.id, !selectedBeneficiary.peer_verified, user.name, '');
+    setPopupOpen(false);
+    loadAll();
+  }
 
-  const handleCreateWorker = async (e: React.FormEvent) => {
+  function handleSwitchWorkspace(wsId: string) {
+    setActiveWorkspaceOverride(wsId);
+    setActiveWsId(wsId);
+    setSelectedBeneficiary(null);
+    setVisitTarget(null);
+    setPathwaySession(null);
+    setPathwayPoints([]);
+  }
+
+  async function handleGrantAdmin(e: React.FormEvent) {
     e.preventDefault();
-    setWorkerMsg('');
+    setBusyAction(true);
     try {
-      await api.createWorker({
-        ...newWorker,
-        assigned_ward_no: Number(newWorker.assigned_ward_no),
-        home_lat: newWorker.home_lat ? Number(newWorker.home_lat) : null,
-        home_lng: newWorker.home_lng ? Number(newWorker.home_lng) : null
+      const res = await api.grantAdminAccess({
+        email: newAdminEmail.trim(),
+        workspace_name: newAdminWsName.trim() || undefined,
+        note: newAdminNote.trim() || undefined
       });
-      setWorkerMsg(t('সংরক্ষিত ✓', 'Saved ✓'));
-      setNewWorker((p) => ({ ...p, name: '', phone: '', home_label: '' }));
-      const r = await api.getWorkers();
-      setWorkers(r.workers);
+      setNewAdminEmail('');
+      setNewAdminWsName('');
+      setNewAdminNote('');
+      showToast(
+        true,
+        res.account_exists
+          ? t('অ্যাডমিন এক্সেস সক্রিয় হয়েছে — আলাদা ওয়ার্কস্পেস যুক্ত হয়েছে।', 'Admin access active with dedicated workspace.')
+          : t('অ্যাডমিন এক্সেস প্রি-অনুমোদিত হয়েছে — অ্যাকাউন্ট খুললেই প্যানেল চালু হবে।', 'Admin email pre-authorized with dedicated workspace.')
+      );
+      loadAll();
     } catch (err: any) {
-      setWorkerMsg(err.message);
+      showToast(false, err.message);
+    } finally {
+      setBusyAction(false);
     }
-  };
+  }
 
-  const handleUpdateAreaWards = async (areaId: string, nextWards: number) => {
-    if (nextWards < 1 || nextWards > 30) return;
+  async function handleGrantMember(e: React.FormEvent, role: 'sub_admin' | 'worker') {
+    e.preventDefault();
+    setBusyAction(true);
     try {
-      await api.updateAreaWards(areaId, nextWards);
-      const r = await api.getAreas();
-      setAreas(r.areas);
-    } catch {
-      // ignore
+      const payload =
+        role === 'sub_admin'
+          ? { email: newSubEmail.trim(), role: 'sub_admin' as const, note: newSubNote.trim() }
+          : {
+              email: newWorkerEmail.trim(),
+              role: 'worker' as const,
+              assigned_area_id: newWorkerArea,
+              assigned_ward_no: newWorkerWard,
+              note: newWorkerNote.trim()
+            };
+      await api.grantWorkspaceMember(payload);
+      if (role === 'sub_admin') {
+        setNewSubEmail('');
+        setNewSubNote('');
+        showToast(true, t('সাব-অ্যাডমিন এক্সেস দেওয়া হয়েছে।', 'Sub-Admin access granted.'));
+      } else {
+        setNewWorkerEmail('');
+        setNewWorkerNote('');
+        showToast(true, t('ফিল্ড কর্মী এক্সেস দেওয়া হয়েছে।', 'Field Worker access granted.'));
+      }
+      loadAll();
+    } catch (err: any) {
+      showToast(false, err.message);
+    } finally {
+      setBusyAction(false);
     }
+  }
+
+  const navItems: Array<{ id: Tab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'map', label: t('ম্যাপ', 'Map'), icon: MapIcon },
+    { id: 'list', label: t('তালিকা', 'List'), icon: List },
+    { id: 'report', label: t('রিপোর্ট', 'Report'), icon: FileText },
+    { id: 'team', label: canManageSubAdmins ? t('টিম', 'Team') : t('কর্মী', 'Workers'), icon: Users },
+    ...(isSuper ? [{ id: 'super' as Tab, label: t('অ্যাডমিন', 'Admins'), icon: Shield }] : []),
+    { id: 'audit', label: t('লগ', 'Log'), icon: History }
+  ];
+
+  const statusPill = (st: string) => {
+    if (st === 'approved') return 'bg-[#F0F9F4] text-[#1F7A54]';
+    if (st === 'flagged') return 'bg-[#FDF2F2] text-[#B42318]';
+    if (st === 'rejected') return 'bg-[#F4F3EF] text-[#6E7280]';
+    return 'bg-[#FDF6DF] text-[#9A6F00]';
   };
 
-  const handleDecideAdmin = async (id: string, decision: 'approved' | 'rejected') => {
-    try {
-      await api.decideAdminRequest(id, decision);
-      const r = await api.getAdminRequests();
-      setPendingAdmins(r.pending);
-      setApprovedAdmins(r.admins);
-    } catch {
-      // ignore
-    }
-  };
-
-  const handlePromoteWorker = async (id: string) => {
-    try {
-      await api.promoteUserRole(id, 'admin');
-      await loadAll();
-    } catch {
-      // ignore
-    }
-  };
-
-  const lookupAreaName = (areaId: string, fallbackBn?: string, fallbackEn?: string) => {
-    const found = areas.find((a) => a.id === areaId);
-    return areaName(found, fallbackBn, fallbackEn);
+  const statusLabel = (st: string) => {
+    if (st === 'approved') return t('অনুমোদিত', 'Approved');
+    if (st === 'flagged') return t('ফ্ল্যাগড', 'Flagged');
+    if (st === 'rejected') return t('বাতিল', 'Rejected');
+    return t('অপেক্ষমাণ', 'Pending');
   };
 
   return (
-    <div className="max-w-[1520px] mx-auto px-4 sm:px-6 pt-1 pb-24 md:pb-8 space-y-4">
-      {/* Reference-Style Floating White KPI Cards with Dark Rounded-Square Icons */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="soft-card p-3.5 flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-3">
-            <div className="ink-icon-tile h-11 w-11 shrink-0">
-              <Radio className={`h-5 w-5 ${wsConnected ? 'text-[#FFD52E] animate-pulse' : 'text-white/50'}`} />
-            </div>
-            <div>
-              <div className="text-[11px] font-medium text-[#8A8D9F]">{t('লাইভ কর্মী', 'Live Workers')}</div>
-              <div className="font-num text-xl font-extrabold text-[#1C1C2B]">{stats?.active_workers ?? 0}</div>
-            </div>
+    <div className="px-3.5 sm:px-6 pt-4 pb-28 space-y-4">
+      {/* Super Admin Workspace Switcher (ONLY rendered for fardintanvir286@gmail.com) */}
+      {isSuper && allWorkspaces.length > 0 && (
+        <div className="soft-card-sm px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-[12px] font-semibold text-[#14161F]">
+            <Building2 className="h-4 w-4 text-[#6E7280]" />
+            <span>{t('সক্রিয় ওয়ার্কস্পেস', 'Active Workspace')}</span>
           </div>
-          <span className="rounded-full bg-[#FFF9DB] px-2 py-0.5 text-[10px] font-bold text-[#1C1C2B]">
-            {wsConnected ? 'LIVE' : '...'}
-          </span>
+          <select
+            value={activeWsId}
+            onChange={(e) => handleSwitchWorkspace(e.target.value)}
+            className="soft-input px-3 py-1.5 text-[12.5px] font-semibold max-w-[260px]"
+          >
+            {allWorkspaces.map((ws) => (
+              <option key={ws.id} value={ws.id}>
+                {ws.name} ({ws.beneficiaries_count})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {actionToast && (
+        <div
+          className={`soft-card-sm px-4 py-2.5 text-[12.5px] font-semibold ${
+            actionToast.ok ? 'bg-[#F0F9F4] text-[#1F7A54]' : 'bg-[#FDF2F2] text-[#B42318]'
+          }`}
+        >
+          {actionToast.text}
+        </div>
+      )}
+
+      {/* Calm Editorial 4-KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="soft-card px-4 py-3.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11.5px] font-medium text-[#6E7280]">{t('সক্রিয় কর্মী', 'Active Field')}</span>
+            <span className={`h-2 w-2 rounded-full ${wsLive ? 'bg-[#1F7A54]' : 'bg-[#B0B3BE]'}`} />
+          </div>
+          <div className="mt-1.5 flex items-baseline justify-between">
+            <span className="font-num text-[24px] font-bold tracking-tight text-[#14161F]">{stats?.active_workers ?? 0}</span>
+            <span className="font-num text-[11px] text-[#6E7280]">{formatDist(stats?.total_distance_m ?? 0)}</span>
+          </div>
         </div>
 
-        <div className="soft-card p-3.5 flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-3">
-            <div className="ink-icon-tile h-11 w-11 shrink-0">
-              <Users className="h-5 w-5 text-white" />
-            </div>
-            <div>
-              <div className="text-[11px] font-medium text-[#8A8D9F]">{t('মোট জরিপ', 'Total Entries')}</div>
-              <div className="font-num text-xl font-extrabold text-[#1C1C2B]">{stats?.total_beneficiaries ?? 0}</div>
-            </div>
-          </div>
-          <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-[#1C1C2B] text-white">
-            <ChevronRight className="h-4 w-4" />
+        <div className="soft-card px-4 py-3.5">
+          <div className="text-[11.5px] font-medium text-[#6E7280]">{t('মোট জরিপ', 'Total Records')}</div>
+          <div className="mt-1.5 flex items-baseline justify-between">
+            <span className="font-num text-[24px] font-bold tracking-tight text-[#14161F]">{stats?.total_beneficiaries ?? 0}</span>
+            <span className="font-num text-[11px] text-[#1F7A54] font-semibold">{stats?.approved ?? 0} ✓</span>
           </div>
         </div>
 
-        <div className="soft-card p-3.5 flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#FFD52E] text-[#1C1C2B]">
-              <ShieldCheck className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="text-[11px] font-medium text-[#8A8D9F]">{t('অতি জরুরি', 'Urgent Eligible')}</div>
-              <div className="font-num text-xl font-extrabold text-[#1C1C2B]">{stats?.critical_eligible ?? 0}</div>
-            </div>
+        <div className="soft-card px-4 py-3.5">
+          <div className="text-[11.5px] font-medium text-[#6E7280]">{t('অতি জরুরি', 'Critical Need')}</div>
+          <div className="mt-1.5 flex items-baseline justify-between">
+            <span className="font-num text-[24px] font-bold tracking-tight text-[#14161F]">{stats?.critical_eligible ?? 0}</span>
+            <span className="font-num text-[11px] text-[#9A6F00] font-semibold">{stats?.avg_trust_score ?? 0}%</span>
           </div>
-          <span className="font-num text-[11px] font-bold text-[#8A8D9F]">{formatDist(stats?.total_distance_m ?? 0)}</span>
         </div>
 
-        <div className="soft-card p-3.5 flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-3">
-            <div className="ink-icon-tile h-11 w-11 shrink-0">
-              <AlertTriangle className="h-5 w-5 text-[#FFD52E]" />
-            </div>
-            <div>
-              <div className="text-[11px] font-medium text-[#8A8D9F]">{t('সন্দেহজনক / অনুরোধ', 'Flagged / Req')}</div>
-              <div className="font-num text-xl font-extrabold text-[#1C1C2B]">
-                {stats?.flagged ?? 0}
-                {pendingAdmins.length > 0 && (
-                  <span className="ml-1.5 rounded-full bg-[#FFD52E] px-2 py-0.5 text-[10px] font-bold text-[#1C1C2B]">
-                    +{pendingAdmins.length}
-                  </span>
-                )}
-              </div>
-            </div>
+        <div className="soft-card px-4 py-3.5">
+          <div className="text-[11.5px] font-medium text-[#6E7280]">{t('সন্দেহজনক', 'Flagged')}</div>
+          <div className="mt-1.5 flex items-baseline justify-between">
+            <span className="font-num text-[24px] font-bold tracking-tight text-[#14161F]">{stats?.flagged ?? 0}</span>
+            <span className="text-[11px] text-[#6E7280]">{stats?.pending ?? 0} {t('বাকি', 'wait')}</span>
           </div>
         </div>
       </div>
 
-      {/* Clean Minimal Horizontal Text Tabs (like Tables | Chairs | Lamps | All in reference!) + Pill Filters */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="hidden md:flex items-center gap-6 text-sm font-semibold">
-          {(
-            [
-              ['map', t('লাইভ ম্যাপ', 'Live Map')],
-              ['list', t('জরিপ তালিকা', 'Entries')],
-              ['public', t('পাবলিক রিপোর্ট', 'Report')],
-              ['workers', t('কর্মী ও পারমিশন', 'Team & Roles')],
-              ['audit', t('অডিট লগ', 'Audit Log')]
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              onClick={() => setActiveTab(id)}
-              className={`pb-1 transition ${
-                activeTab === id
-                  ? 'text-[#1C1C2B] font-extrabold border-b-2 border-[#FFD52E]'
-                  : 'text-[#8A8D9F] hover:text-[#1C1C2B]'
-              }`}
-            >
-              {label}
-              {id === 'workers' && pendingAdmins.length > 0 && (
-                <span className="ml-1.5 rounded-full bg-[#FFD52E] px-1.5 py-0.5 text-[10px] font-bold text-[#1C1C2B]">
-                  {pendingAdmins.length}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
-
-        {/* Clean Single-Line Pill Filter Strip */}
-        <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+      {/* Single-Row Clean Filter Pill Strip */}
+      {(tab === 'map' || tab === 'list' || tab === 'report') && (
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
           <select
             value={areaFilter}
             onChange={(e) => {
-              const id = e.target.value;
-              setAreaFilter(id);
+              const v = e.target.value;
+              setAreaFilter(v);
               setWardFilter('all');
-              const found = areas.find((a) => a.id === id);
-              if (found) setZoomTarget({ lat: found.center_lat, lng: found.center_lng, zoom: 15, ts: Date.now() });
+              const found = areas.find((a) => a.id === v);
+              if (found) setFocusTarget({ lat: found.center_lat, lng: found.center_lng, zoom: 15, ts: Date.now() });
             }}
-            className="flex-1 sm:flex-none rounded-full bg-[#1C1C2B] px-3.5 py-2 text-xs font-semibold text-white shadow-card focus:outline-none"
+            className="rounded-full bg-[#14161F] text-white px-3.5 py-2 text-[12px] font-semibold shrink-0 outline-none cursor-pointer"
           >
-            <option value="all">{t('সকল এলাকা (ত্রিশাল)', 'All Areas (Trishal)')}</option>
+            <option value="all">{t('সকল এলাকা', 'All Areas')}</option>
             {areas.map((a) => (
               <option key={a.id} value={a.id}>
                 {areaName(a)} ({a.wards})
@@ -470,505 +417,395 @@ export function AdminDashboard() {
             value={wardFilter}
             disabled={!selectedFilterArea}
             onChange={(e) => setWardFilter(e.target.value)}
-            className="rounded-full bg-white px-3.5 py-2 text-xs font-semibold text-[#1C1C2B] shadow-card focus:outline-none disabled:opacity-50"
+            className="rounded-full bg-white border border-[#14161F]/[0.08] px-3 py-2 text-[12px] font-medium text-[#14161F] shrink-0 disabled:opacity-45 outline-none"
           >
-            {!selectedFilterArea ? (
-              <option value="all">{t('ওয়ার্ড', 'Ward')}</option>
-            ) : (
-              <>
-                <option value="all">{t(`সব (${selectedFilterArea.wards})`, `All (${selectedFilterArea.wards})`)}</option>
-                {filterWards.map((w) => (
-                  <option key={w} value={w}>
-                    {wardLabel(w)}
-                  </option>
-                ))}
-              </>
-            )}
+            <option value="all">{selectedFilterArea ? `${t('সব ওয়ার্ড', 'All')} (${selectedFilterArea.wards})` : t('ওয়ার্ড', 'Ward')}</option>
+            {selectedFilterArea &&
+              Array.from({ length: selectedFilterArea.wards }, (_, i) => i + 1).map((w) => (
+                <option key={w} value={String(w)}>
+                  {wardLabel(w)}
+                </option>
+              ))}
           </select>
 
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="rounded-full bg-white px-3 py-2 text-xs font-semibold text-[#1C1C2B] shadow-card focus:outline-none"
-          >
-            <option value="all">{t('সব স্ট্যাটাস', 'All Status')}</option>
-            <option value="flagged">{t('সন্দেহজনক', 'Flagged')}</option>
-            <option value="pending">{t('অপেক্ষমাণ', 'Pending')}</option>
-            <option value="approved">{t('অনুমোদিত', 'Approved')}</option>
-          </select>
+          {tab !== 'report' && (
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="rounded-full bg-white border border-[#14161F]/[0.08] px-3 py-2 text-[12px] font-medium text-[#14161F] shrink-0 outline-none"
+            >
+              <option value="all">{t('সব স্ট্যাটাস', 'All Status')}</option>
+              <option value="pending">{t('অপেক্ষমাণ', 'Pending')}</option>
+              <option value="approved">{t('অনুমোদিত', 'Approved')}</option>
+              <option value="flagged">{t('ফ্ল্যাগড', 'Flagged')}</option>
+              <option value="rejected">{t('বাতিল', 'Rejected')}</option>
+            </select>
+          )}
 
           <button
-            onClick={loadAll}
-            className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[#1C1C2B] shadow-card hover:bg-[#1C1C2B] hover:text-[#FFD52E] transition"
-            aria-label={t('রিফ্রেশ', 'Refresh')}
+            type="button"
+            onClick={() => loadAll()}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white border border-[#14161F]/[0.08] text-[#14161F] hover:bg-[#14161F] hover:text-white transition"
+            title={t('রিফ্রেশ', 'Refresh')}
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
 
           <a
-            href={`/api/export/csv?area_id=${areaFilter}&status=${statusFilter}`}
-            className="btn-sun-pill px-3.5 py-2 text-xs flex items-center gap-1"
+            href={api.exportCsvUrl({
+              ...(areaFilter !== 'all' ? { area_id: areaFilter } : {}),
+              ...(statusFilter !== 'all' ? { status: statusFilter } : {})
+            })}
+            className="btn-ghost-pill px-3.5 py-2 text-[12px] inline-flex items-center gap-1.5 shrink-0"
           >
             <Download className="h-3.5 w-3.5" /> CSV
           </a>
         </div>
-      </div>
+      )}
 
-      {/* TAB 1: ORGANIZED LIVE MAP + LOCATION PINS + POPUP */}
-      {activeTab === 'map' && (
+      {/* ==================== TAB: MAP ==================== */}
+      {tab === 'map' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Live HD Map FIRST on mobile, 8 cols on desktop */}
-          <div className="order-1 lg:order-2 lg:col-span-8 h-[58vh] min-h-[380px] lg:h-[680px]">
+          <div className="lg:col-span-8 h-[430px] sm:h-[520px] lg:h-[600px]">
             <AdminMap
               areas={areas}
               workers={workers}
               beneficiaries={beneficiaries}
               selectedAreaId={areaFilter}
-              selectedBeneficiary={selectedBeneficiary}
-              onSelectBeneficiary={handleSelectBeneficiary}
-              visitTarget={visitTarget}
-              onCloseVisit={() => setVisitTarget(null)}
-              pathwaySession={pathwaySession}
               pathwayPoints={pathwayPoints}
-              zoomTarget={zoomTarget}
+              pathwaySession={pathwaySession}
+              selectedBeneficiary={selectedBeneficiary}
+              visitTarget={visitTarget}
+              zoomTarget={focusTarget}
+              onSelectBeneficiary={handlePinClick}
+              onCloseVisit={() => setVisitTarget(null)}
             />
           </div>
 
-          {/* Left Organized List: Active Pathways & Submissions */}
-          <div className="order-2 lg:order-1 lg:col-span-4 space-y-4 lg:max-h-[680px] lg:overflow-y-auto pr-0.5">
-            {/* Active & Recent Pathways */}
+          <div className="lg:col-span-4 space-y-4">
+            {/* Pathway Sessions */}
             <div className="soft-card p-4 space-y-2.5">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-extrabold text-[#1C1C2B] flex items-center gap-2">
-                  <Footprints className="h-4 w-4 text-[#1C1C2B]" /> {t('কর্মীর পাথওয়ে', 'Worker Pathways')}
-                </h3>
-                <span className="rounded-full bg-[#EEF0F5] px-2.5 py-0.5 font-num text-[11px] font-bold text-[#1C1C2B]">
-                  {sessions.length}
-                </span>
+                <h3 className="text-[13.5px] font-bold text-[#14161F]">{t('ফিল্ড পাথওয়ে', 'Field Pathways')}</h3>
+                <span className="font-num text-[11px] text-[#6E7280]">{sessions.length}</span>
               </div>
-              <div className="space-y-2">
-                {sessions.slice(0, 6).map((s) => {
-                  const active = pathwaySession?.id === s.id;
-                  return (
-                    <button
-                      key={s.id}
-                      onClick={() => loadPathway(s.id)}
-                      className={`w-full text-left rounded-2xl p-3 transition flex items-center justify-between gap-2 ${
-                        active ? 'bg-[#1C1C2B] text-white shadow-pill' : 'bg-[#F4F6FA] hover:bg-[#EAECEF] text-[#1C1C2B]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold truncate">{s.worker_name}</div>
-                        <div className={`text-[11px] truncate ${active ? 'text-white/70' : 'text-[#8A8D9F]'}`}>
-                          {lookupAreaName(s.area_id, s.area_name_bn)} · {wardLabel(s.ward_no)}
+              {sessions.length === 0 ? (
+                <p className="text-[12px] text-[#6E7280] py-3 text-center">
+                  {t('এই ওয়ার্কস্পেসে এখনো কোনো ফিল্ড সেশন নেই।', 'No field sessions recorded yet.')}
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-52 overflow-y-auto">
+                  {sessions.slice(0, 8).map((s) => {
+                    const active = pathwaySession?.id === s.id;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => openPathway(s.id)}
+                        className={`w-full text-left rounded-2xl px-3 py-2.5 transition flex items-center justify-between gap-2 ${
+                          active ? 'bg-[#14161F] text-white' : 'bg-[#F7F6F2] hover:bg-[#EFECE4] text-[#14161F]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-semibold truncate">{s.worker_name}</div>
+                          <div className={`text-[11px] truncate ${active ? 'text-white/70' : 'text-[#6E7280]'}`}>
+                            {s.area_name_bn} · {wardLabel(s.ward_no)}
+                          </div>
                         </div>
-                      </div>
-                      <div className="text-right shrink-0">
                         <span
-                          className={`rounded-full px-2 py-0.5 font-num text-[10px] font-bold ${
+                          className={`font-num text-[11px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
                             s.status === 'active'
-                              ? 'bg-[#FFD52E] text-[#1C1C2B]'
+                              ? 'bg-[#E9B424] text-[#14161F]'
                               : active
                               ? 'bg-white/15 text-white'
-                              : 'bg-white text-[#1C1C2B]'
+                              : 'bg-white text-[#14161F]'
                           }`}
                         >
                           {s.status === 'active' ? 'LIVE' : formatDist(s.total_distance_m)}
                         </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {/* Recent Submissions (Tap to open Popup or Direct Visit!) */}
+            {/* Submitted Locations Quick List */}
             <div className="soft-card p-4 space-y-2.5">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-extrabold text-[#1C1C2B] flex items-center gap-2">
-                  <MapPin className="h-4 w-4 text-[#1C1C2B]" /> {t('সাবমিশন লোকেশন', 'Submission Pins')}
-                </h3>
-                <span className="rounded-full bg-[#FFD52E] px-2.5 py-0.5 font-num text-[11px] font-bold text-[#1C1C2B]">
-                  {beneficiaries.length}
-                </span>
+                <h3 className="text-[13.5px] font-bold text-[#14161F]">{t('সাবমিটকৃত লোকেশন', 'Submitted Locations')}</h3>
+                <span className="font-num text-[11px] text-[#6E7280]">{beneficiaries.length}</span>
               </div>
-              <div className="space-y-2">
-                {beneficiaries.map((b) => (
-                  <div
-                    key={b.id}
-                    onClick={() => handleSelectBeneficiary(b)}
-                    className="cursor-pointer rounded-2xl bg-[#F4F6FA] p-3 hover:bg-[#EAECEF] transition flex items-center justify-between gap-2.5"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div
-                        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl font-num text-xs font-extrabold ${
-                          b.verification_status === 'flagged'
-                            ? 'bg-red-100 text-red-600'
-                            : b.verification_status === 'approved'
-                            ? 'bg-emerald-100 text-emerald-700'
-                            : 'bg-[#FFD52E] text-[#1C1C2B]'
-                        }`}
-                      >
-                        {b.trust_score}%
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-[#1C1C2B] truncate">{b.full_name}</div>
-                        <div className="text-[11px] text-[#8A8D9F] truncate">
-                          {lookupAreaName(b.area_id, b.area_name_bn, b.area_name_en)} · {wardLabel(b.ward_no)}
+              {beneficiaries.length === 0 ? (
+                <p className="text-[12px] text-[#6E7280] py-4 text-center">
+                  {t('এখনো কোনো তথ্য সাবমিট হয়নি।', 'No submissions yet in this workspace.')}
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {beneficiaries.slice(0, 12).map((b) => (
+                    <div
+                      key={b.id}
+                      onClick={() => handlePinClick(b)}
+                      className="rounded-2xl bg-[#F7F6F2] hover:bg-[#EFECE4] transition p-3 flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="ink-icon-tile h-8 w-8 shrink-0">
+                          <MapPin className="h-3.5 w-3.5 text-[#E9B424]" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-semibold text-[#14161F] truncate">{b.full_name}</div>
+                          <div className="text-[11px] text-[#6E7280] truncate">
+                            {b.para_village} · {wardLabel(b.ward_no)} · <span className="font-num">{b.trust_score}%</span>
+                          </div>
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          handleStartVisit(b);
+                        }}
+                        className="btn-ink-pill px-3 py-1.5 text-[11px] inline-flex items-center gap-1 shrink-0"
+                      >
+                        <Navigation className="h-3 w-3 text-[#E9B424]" />
+                        {t('ভিজিট', 'Visit')}
+                      </button>
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleStartVisit(b);
-                      }}
-                      className="btn-ink-pill px-3 py-1.5 text-[11px] flex items-center gap-1 shrink-0"
-                    >
-                      <Navigation className="h-3 w-3 text-[#FFD52E]" /> {t('ভিজিট', 'Visit')}
-                    </button>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* TAB 2: BENEFICIARY LIST */}
-      {activeTab === 'list' && (
-        <div className="soft-card p-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="relative flex-1 min-w-[200px]">
-              <Search className="absolute left-3.5 top-3 h-4 w-4 text-[#8A8D9F]" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t('নাম, পাড়া বা ভাতার তথ্য খুঁজুন...', 'Search name, village, or aid...')}
-                className="soft-input w-full pl-10 pr-4 py-2.5 text-xs"
-              />
-            </div>
-            <select
-              value={govtAidFilter}
-              onChange={(e) => setGovtAidFilter(e.target.value)}
-              className="soft-input px-3.5 py-2.5 text-xs font-semibold"
-            >
-              <option value="all">{t('সরকারি ভাতা: সব', 'Govt Aid: All')}</option>
-              <option value="transferred">{t('ট্রান্সফার / বাদ', 'Transferred / Cut')}</option>
-              <option value="stopped">{t('বন্ধ', 'Stopped')}</option>
-              <option value="never">{t('কখনো পায়নি', 'Never')}</option>
-              <option value="receiving">{t('পাচ্ছে', 'Receiving')}</option>
-            </select>
-            <select
-              value={workerFilter}
-              onChange={(e) => setWorkerFilter(e.target.value)}
-              className="soft-input px-3.5 py-2.5 text-xs font-semibold"
-            >
-              <option value="all">{t('সব কর্মী', 'All Workers')}</option>
-              {workers.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name}
-                </option>
-              ))}
-            </select>
+      {/* ==================== TAB: LIST ==================== */}
+      {tab === 'list' && (
+        <div className="space-y-3">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-[#8E92A0]" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t('নাম, গ্রাম, ফোন বা NID দিয়ে খুঁজুন...', 'Search by name, village, phone or NID...')}
+              className="soft-input bg-white w-full pl-11 pr-4 py-2.5 text-[13px]"
+            />
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {beneficiaries.map((b) => (
-              <div
-                key={b.id}
-                onClick={() => handleSelectBeneficiary(b)}
-                className="cursor-pointer rounded-2xl bg-[#F4F6FA] p-4 hover:bg-[#EAECEF] transition flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-sm text-[#1C1C2B] truncate">{b.full_name}</span>
-                    <span className="rounded-full bg-[#FFD52E] px-2 py-0.5 font-num text-[10px] font-bold text-[#1C1C2B]">
-                      P{b.priority_score}
-                    </span>
+          {beneficiaries.length === 0 ? (
+            <div className="soft-card p-10 text-center text-[13px] text-[#6E7280]">
+              {t('কোনো রেকর্ড পাওয়া যায়নি।', 'No matching records found.')}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {beneficiaries.map((b) => (
+                <div
+                  key={b.id}
+                  onClick={() => handlePinClick(b)}
+                  className="soft-card p-4 flex items-center justify-between gap-3 cursor-pointer hover:border-[#14161F]/20 transition"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-bold text-[#14161F] truncate">{b.full_name}</span>
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusPill(b.verification_status)}`}>
+                        {statusLabel(b.verification_status)}
+                      </span>
+                    </div>
+                    <div className="text-[12px] text-[#6E7280] truncate">
+                      {b.father_or_husband} · {areaName(areas.find((a) => a.id === b.area_id), b.area_name_bn, b.area_name_en)}, {wardLabel(b.ward_no)}
+                    </div>
+                    <div className="text-[11.5px] text-[#4A4D5A]">
+                      {b.category} · {b.house_type}
+                    </div>
                   </div>
-                  <div className="text-xs text-[#6B6E80] truncate">
-                    {lookupAreaName(b.area_id, b.area_name_bn, b.area_name_en)} · {wardLabel(b.ward_no)} · {b.para_village}
-                  </div>
-                  <div className="text-[11px] text-[#8A8D9F]">
-                    {aidLabel(b.govt_aid_status)} · {t('ট্রাস্ট', 'Trust')} {b.trust_score}% · {statusLabel(b.verification_status)}
+                  <div className="text-right shrink-0 space-y-1">
+                    <div className="font-num text-[13px] font-bold text-[#14161F]">P{b.priority_score}</div>
+                    <div className="font-num text-[11px] text-[#6E7280]">{b.trust_score}%</div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleStartVisit(b);
-                  }}
-                  className="btn-ink-pill px-3.5 py-2 text-xs flex items-center gap-1 shrink-0"
-                >
-                  <Navigation className="h-3.5 w-3.5 text-[#FFD52E]" /> {t('ভিজিট', 'Visit')}
-                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB: PUBLIC REPORT ==================== */}
+      {tab === 'report' && (
+        <div className="space-y-4">
+          <div className="soft-card p-5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6E7280]">
+              {t('প্রকাশযোগ্য স্বচ্ছ প্রতিবেদন', 'Transparency Report')}
+            </div>
+            <h2 className="mt-0.5 text-[18px] font-bold text-[#14161F]">
+              {workspaceInfo?.name || t('ত্রিশাল উপজেলা যোগ্য তালিকা', 'Eligible Priority List')}
+            </h2>
+            {publicReport && (
+              <div className="mt-4 grid grid-cols-3 gap-3">
+                <div className="rounded-2xl bg-[#F7F6F2] p-3">
+                  <div className="text-[11px] text-[#6E7280]">{t('যোগ্য পরিবার', 'Eligible')}</div>
+                  <div className="font-num text-[20px] font-bold text-[#14161F]">{publicReport.summary.total_eligible}</div>
+                </div>
+                <div className="rounded-2xl bg-[#F7F6F2] p-3">
+                  <div className="text-[11px] text-[#6E7280]">{t('অতি জরুরি', 'Critical')}</div>
+                  <div className="font-num text-[20px] font-bold text-[#14161F]">{publicReport.summary.critical_count}</div>
+                </div>
+                <div className="rounded-2xl bg-[#F7F6F2] p-3">
+                  <div className="text-[11px] text-[#6E7280]">{t('গড় ট্রাস্ট', 'Avg Trust')}</div>
+                  <div className="font-num text-[20px] font-bold text-[#1F7A54]">{publicReport.summary.avg_trust_score}%</div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            {(publicReport?.entries || []).map((e, i) => (
+              <div key={e.id} className="soft-card-sm p-4 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-bold text-[#14161F]">
+                    <span className="font-num text-[#6E7280] mr-1.5">{i + 1}.</span>
+                    {e.full_name}
+                  </div>
+                  <div className="text-[12px] text-[#6E7280] truncate">
+                    {e.area_name_bn} · {wardLabel(e.ward_no)} · {e.para_village} · {e.phone_masked}
+                  </div>
+                </div>
+                <span className="font-num rounded-full bg-[#14161F] text-[#E9B424] px-3 py-1 text-[12px] font-bold shrink-0">
+                  P{e.priority_score}
+                </span>
               </div>
             ))}
           </div>
         </div>
       )}
 
-      {/* TAB 3: PRIVACY-SAFE PUBLIC REPORT */}
-      {activeTab === 'public' && (
-        <div className="soft-card p-5 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <span className="rounded-full bg-[#FFD52E] px-2.5 py-0.5 text-[10px] font-bold text-[#1C1C2B]">
-                PUBLIC REPORT
-              </span>
-              <h2 className="text-lg font-extrabold text-[#1C1C2B] mt-1">
-                {t('ত্রিশাল — যোগ্য উপকারভোগী তালিকা', 'Trishal — Eligible Beneficiaries')}
-              </h2>
-            </div>
-            <button onClick={() => window.print()} className="btn-ink-pill px-4 py-2 text-xs flex items-center gap-1.5">
-              <Printer className="h-3.5 w-3.5 text-[#FFD52E]" /> {t('প্রিন্ট', 'Print')}
-            </button>
-          </div>
-
-          {publicReport && (
-            <>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="rounded-2xl bg-[#F4F6FA] p-3">
-                  <div className="text-[#8A8D9F]">{t('যোগ্য পরিবার', 'Eligible')}</div>
-                  <div className="font-num text-xl font-extrabold text-[#1C1C2B] mt-0.5">{publicReport.summary.total_eligible}</div>
-                </div>
-                <div className="rounded-2xl bg-[#FFF9DB] p-3">
-                  <div className="text-[#8A8D9F]">{t('অতি জরুরি', 'Critical')}</div>
-                  <div className="font-num text-xl font-extrabold text-[#1C1C2B] mt-0.5">{publicReport.summary.critical_count}</div>
-                </div>
-                <div className="rounded-2xl bg-[#F4F6FA] p-3">
-                  <div className="text-[#8A8D9F]">{t('ভাতা বাদ/ট্রান্সফার', 'Aid Cut')}</div>
-                  <div className="font-num text-xl font-extrabold text-[#1C1C2B] mt-0.5">
-                    {publicReport.summary.stopped_or_transferred_aid}
-                  </div>
-                </div>
-                <div className="rounded-2xl bg-[#F4F6FA] p-3">
-                  <div className="text-[#8A8D9F]">{t('গড় ট্রাস্ট', 'Avg Trust')}</div>
-                  <div className="font-num text-xl font-extrabold text-[#1C1C2B] mt-0.5">{publicReport.summary.avg_trust_score}%</div>
-                </div>
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-[#EEF0F5] text-[#8A8D9F]">
-                    <tr>
-                      <th className="py-2.5 px-2">#</th>
-                      <th className="py-2.5 px-2">{t('নাম', 'Name')}</th>
-                      <th className="py-2.5 px-2">{t('এলাকা', 'Area')}</th>
-                      <th className="py-2.5 px-2">{t('সরকারি ভাতা', 'Govt Aid')}</th>
-                      <th className="py-2.5 px-2">{t('স্কোর', 'Score')}</th>
-                      <th className="py-2.5 px-2">{t('ফোন', 'Phone')}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#EEF0F5]">
-                    {publicReport.entries.map((e, i) => (
-                      <tr key={e.id}>
-                        <td className="py-3 px-2 font-num text-[#8A8D9F]">{String(i + 1).padStart(2, '0')}</td>
-                        <td className="py-3 px-2">
-                          <div className="font-bold text-[#1C1C2B]">{e.full_name}</div>
-                          <div className="text-[11px] text-[#8A8D9F]">{e.father_or_husband}</div>
-                        </td>
-                        <td className="py-3 px-2 text-[#1C1C2B]">
-                          {e.area_name_bn} · {wardLabel(e.ward_no)} ({e.para_village})
-                        </td>
-                        <td className="py-3 px-2 text-[#6B6E80]">{aidLabel(e.govt_aid_status)}</td>
-                        <td className="py-3 px-2">
-                          <span className="rounded-full bg-[#FFD52E] px-2 py-0.5 font-num font-bold text-[#1C1C2B]">
-                            {e.priority_score}
-                          </span>
-                        </td>
-                        <td className="py-3 px-2 font-num text-[#8A8D9F]">{e.phone_masked}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* TAB 4: WORKERS, ADMIN PERMISSIONS & WARD CONFIG */}
-      {activeTab === 'workers' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-7 space-y-4">
-            {/* Admin Permission Requests */}
-            <div className="soft-card p-5 space-y-3">
+      {/* ==================== TAB: TEAM & ACCESS (STRICTLY SCOPED TO WORKSPACE) ==================== */}
+      {tab === 'team' && (
+        <div className="space-y-5">
+          {/* SUB-ADMIN MANAGEMENT — ONLY visible to Admin & Super Admin (Sub-Admin NEVER sees this!) */}
+          {canManageSubAdmins && (
+            <section className="soft-card p-5 space-y-4">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-extrabold text-[#1C1C2B]">
-                  {t('অ্যাডমিন পারমিশন অনুরোধ', 'Admin Permission Requests')}
-                </h3>
-                <span className="rounded-full bg-[#FFD52E] px-2.5 py-0.5 font-num text-xs font-bold text-[#1C1C2B]">
-                  {pendingAdmins.length}
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <div className="ink-icon-tile h-9 w-9">
+                    <UserCheck className="h-4 w-4 text-[#E9B424]" />
+                  </div>
+                  <div>
+                    <h3 className="text-[15px] font-bold text-[#14161F]">
+                      {t('সাব-অ্যাডমিন এক্সেস', 'Sub-Admin Access')}
+                    </h3>
+                    <p className="text-[11.5px] text-[#6E7280]">
+                      {t('আপনার ওয়ার্কস্পেস পরিচালনার জন্য বিশ্বস্ত ইমেইল যুক্ত করুন', 'Share this workspace admin panel with trusted co-managers')}
+                    </p>
+                  </div>
+                </div>
+                <span className="font-num text-[12px] font-semibold text-[#6E7280]">{subAdmins.length}</span>
               </div>
-              {pendingAdmins.length === 0 ? (
-                <div className="text-xs text-[#8A8D9F]">{t('কোনো অপেক্ষমাণ অনুরোধ নেই।', 'No pending admin requests.')}</div>
-              ) : (
-                pendingAdmins.map((req) => (
-                  <div
-                    key={req.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#FFF9DB] p-3.5 text-xs"
-                  >
-                    <div>
-                      <div className="font-bold text-[#1C1C2B]">{req.name}</div>
-                      <div className="font-num text-[#6B6E80]">{req.phone}</div>
-                      {req.request_note && <div className="text-[11px] text-[#1C1C2B] mt-0.5">{req.request_note}</div>}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button onClick={() => handleDecideAdmin(req.id, 'approved')} className="btn-ink-pill px-3.5 py-1.5 text-[11px]">
-                        {t('অনুমোদন', 'Approve')}
-                      </button>
-                      <button
-                        onClick={() => handleDecideAdmin(req.id, 'rejected')}
-                        className="rounded-full bg-white px-3.5 py-1.5 text-[11px] font-bold text-red-600 shadow-sm"
-                      >
-                        {t('বাতিল', 'Reject')}
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
 
-              {approvedAdmins.length > 0 && (
-                <div className="border-t border-[#EEF0F5] pt-2.5 space-y-1">
-                  <div className="text-[11px] font-bold text-[#8A8D9F]">
-                    {t('সক্রিয় অ্যাডমিন', 'Active Admins')} ({approvedAdmins.length})
-                  </div>
-                  {approvedAdmins.map((a) => (
-                    <div key={a.id} className="flex items-center justify-between text-xs text-[#1C1C2B]">
-                      <span className="font-semibold">{a.name}</span>
-                      <span className="font-num text-[#8A8D9F]">{a.phone}</span>
+              <form onSubmit={(e) => handleGrantMember(e, 'sub_admin')} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <input
+                  type="email"
+                  required
+                  value={newSubEmail}
+                  onChange={(e) => setNewSubEmail(e.target.value)}
+                  placeholder="subadmin@example.com"
+                  className="soft-input sm:col-span-5 px-3.5 py-2.5 text-[13px]"
+                />
+                <input
+                  type="text"
+                  value={newSubNote}
+                  onChange={(e) => setNewSubNote(e.target.value)}
+                  placeholder={t('দায়িত্ব / নোট (ঐচ্ছিক)', 'Role / Note (optional)')}
+                  className="soft-input sm:col-span-4 px-3.5 py-2.5 text-[13px]"
+                />
+                <button
+                  type="submit"
+                  disabled={busyAction}
+                  className="btn-ink-pill sm:col-span-3 py-2.5 px-4 text-[12.5px] inline-flex items-center justify-center gap-1.5"
+                >
+                  <Plus className="h-3.5 w-3.5" /> {t('এক্সেস দিন', 'Grant')}
+                </button>
+              </form>
+
+              {subAdmins.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  {subAdmins.map((sa) => (
+                    <div key={sa.id} className="rounded-2xl bg-[#F7F6F2] px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[13px] font-semibold text-[#14161F] truncate">{sa.account_name || sa.email}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              sa.user_id ? 'bg-[#F0F9F4] text-[#1F7A54]' : 'bg-[#FDF6DF] text-[#9A6F00]'
+                            }`}
+                          >
+                            {sa.user_id ? t('সক্রিয়', 'Active') : t('সাইনআপ বাকি', 'Pending Signup')}
+                          </span>
+                        </div>
+                        <div className="text-[11.5px] text-[#6E7280] truncate">{sa.email}{sa.note ? ` · ${sa.note}` : ''}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.revokeWorkspaceMember(sa.id);
+                          loadAll();
+                        }}
+                        className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-[#B42318] border border-[#14161F]/[0.08] hover:bg-[#FDF2F2]"
+                        title={t('এক্সেস বাতিল', 'Revoke')}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   ))}
                 </div>
               )}
-            </div>
+            </section>
+          )}
 
-            {/* Field Workers */}
-            <div className="soft-card p-5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-extrabold text-[#1C1C2B]">{t('ফিল্ড কর্মী', 'Field Workers')}</h3>
-                <span className="rounded-full bg-[#EEF0F5] px-2.5 py-0.5 font-num text-xs font-bold text-[#1C1C2B]">
-                  {workers.length}
-                </span>
-              </div>
-              {workers.map((w) => (
-                <div
-                  key={w.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#F4F6FA] p-3 text-xs"
-                >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-[#1C1C2B]">{w.name}</span>
-                      {w.active_session_id && (
-                        <span className="rounded-full bg-[#FFD52E] px-2 py-0.5 font-num text-[9px] font-bold text-[#1C1C2B]">
-                          LIVE
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[#8A8D9F] mt-0.5">
-                      {lookupAreaName(w.assigned_area_id, w.area_name_bn, w.area_name_en)} · {wardLabel(w.assigned_ward_no)} ·{' '}
-                      <span className="font-num">{w.phone}</span>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <div className="text-right font-num text-[11px] text-[#6B6E80]">
-                      <div className="font-bold text-[#1C1C2B]">
-                        {w.total_submissions ?? 0} {t('এন্ট্রি', 'entries')}
-                      </div>
-                      <div>{formatDist(w.total_walked_m ?? 0)}</div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handlePromoteWorker(w.id)}
-                      className="rounded-full bg-white px-3 py-1.5 text-[10px] font-bold text-[#1C1C2B] shadow-sm hover:bg-[#1C1C2B] hover:text-white transition"
-                    >
-                      {t('অ্যাডমিন', 'Make Admin')}
-                    </button>
-                  </div>
+          {/* FIELD WORKER ACCESS — Visible to Admin, Sub-Admin & Super Admin */}
+          <section className="soft-card p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="ink-icon-tile h-9 w-9">
+                  <UserPlus className="h-4 w-4 text-[#E9B424]" />
                 </div>
-              ))}
+                <div>
+                  <h3 className="text-[15px] font-bold text-[#14161F]">
+                    {t('ফিল্ড কর্মী এক্সেস', 'Field Worker Access')}
+                  </h3>
+                  <p className="text-[11.5px] text-[#6E7280]">
+                    {t('কর্মীর ইমেইল যুক্ত করলে সে শুধু তথ্য এন্ট্রি ও ট্র্যাকিং দেখতে পাবে', 'Authorized workers can only submit field data to your workspace')}
+                  </p>
+                </div>
+              </div>
+              <span className="font-num text-[12px] font-semibold text-[#6E7280]">{workerGrants.length}</span>
             </div>
 
-            {/* Union/Pourashava Ward Count Config */}
-            <div className="soft-card p-5 space-y-2.5">
-              <h3 className="text-sm font-extrabold text-[#1C1C2B]">
-                {t('ইউনিয়ন / পৌরসভা ওয়ার্ড সংখ্যা', 'Union / Pourashava Ward Count')}
-              </h3>
+            <form onSubmit={(e) => handleGrantMember(e, 'worker')} className="space-y-2.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {areas.map((a) => (
-                  <div key={a.id} className="flex items-center justify-between rounded-2xl bg-[#F4F6FA] px-3 py-2 text-xs">
-                    <span className="font-semibold text-[#1C1C2B] truncate pr-2">{areaName(a)}</span>
-                    <div className="flex items-center gap-1.5 shrink-0 font-num">
-                      <button
-                        type="button"
-                        onClick={() => handleUpdateAreaWards(a.id, a.wards - 1)}
-                        className="h-7 w-7 rounded-full bg-white font-bold text-[#1C1C2B] shadow-sm hover:bg-[#1C1C2B] hover:text-white"
-                      >
-                        −
-                      </button>
-                      <span className="w-6 text-center font-extrabold text-[#1C1C2B]">{a.wards}</span>
-                      <button
-                        type="button"
-                        onClick={() => handleUpdateAreaWards(a.id, a.wards + 1)}
-                        className="h-7 w-7 rounded-full bg-white font-bold text-[#1C1C2B] shadow-sm hover:bg-[#1C1C2B] hover:text-white"
-                      >
-                        +
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* Add New Worker Card */}
-          <div className="lg:col-span-5 soft-card p-5 h-fit space-y-3">
-            <h3 className="text-sm font-extrabold text-[#1C1C2B]">{t('নতুন কর্মী যুক্ত করুন', 'Add Field Worker')}</h3>
-            <form onSubmit={handleCreateWorker} className="space-y-3 text-xs">
-              <input
-                required
-                value={newWorker.name}
-                onChange={(e) => setNewWorker({ ...newWorker, name: e.target.value })}
-                placeholder={t('কর্মীর নাম', 'Full Name')}
-                className="soft-input w-full px-3.5 py-2.5"
-              />
-              <div className="grid grid-cols-2 gap-2">
                 <input
+                  type="email"
                   required
-                  value={newWorker.phone}
-                  onChange={(e) => setNewWorker({ ...newWorker, phone: e.target.value })}
-                  placeholder={t('মোবাইল', 'Phone')}
-                  className="soft-input px-3.5 py-2.5 font-num"
+                  value={newWorkerEmail}
+                  onChange={(e) => setNewWorkerEmail(e.target.value)}
+                  placeholder="worker@example.com"
+                  className="soft-input px-3.5 py-2.5 text-[13px]"
                 />
                 <input
-                  required
-                  value={newWorker.pin}
-                  onChange={(e) => setNewWorker({ ...newWorker, pin: e.target.value })}
-                  placeholder={t('পিন', 'PIN')}
-                  className="soft-input px-3.5 py-2.5 font-num"
+                  type="text"
+                  value={newWorkerNote}
+                  onChange={(e) => setNewWorkerNote(e.target.value)}
+                  placeholder={t('পরিচয় / নোট (ঐচ্ছিক)', 'Note (optional)')}
+                  className="soft-input px-3.5 py-2.5 text-[13px]"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-5 sm:grid-cols-12 gap-2">
                 <select
-                  value={newWorker.assigned_area_id}
+                  value={newWorkerArea}
                   onChange={(e) => {
-                    const a = areas.find((x) => x.id === e.target.value);
-                    setNewWorker({
-                      ...newWorker,
-                      assigned_area_id: e.target.value,
-                      assigned_ward_no: 1,
-                      home_lat: a ? String(a.center_lat - 0.0015) : newWorker.home_lat,
-                      home_lng: a ? String(a.center_lng - 0.0015) : newWorker.home_lng
-                    });
+                    setNewWorkerArea(e.target.value);
+                    setNewWorkerWard(1);
                   }}
-                  className="soft-input px-3 py-2.5"
+                  className="soft-input col-span-3 sm:col-span-5 px-3 py-2.5 text-[13px]"
                 >
                   {areas.map((a) => (
                     <option key={a.id} value={a.id}>
@@ -977,276 +814,486 @@ export function AdminDashboard() {
                   ))}
                 </select>
                 <select
-                  value={newWorker.assigned_ward_no}
-                  onChange={(e) => setNewWorker({ ...newWorker, assigned_ward_no: Number(e.target.value) })}
-                  className="soft-input px-3 py-2.5"
+                  value={Math.min(newWorkerWard, newWorkerAreaObj?.wards || 9)}
+                  onChange={(e) => setNewWorkerWard(Number(e.target.value))}
+                  className="soft-input col-span-2 sm:col-span-4 px-3 py-2.5 text-[13px]"
                 >
-                  {newWorkerWards.map((w) => (
+                  {Array.from({ length: newWorkerAreaObj?.wards || 9 }, (_, i) => i + 1).map((w) => (
                     <option key={w} value={w}>
                       {wardLabel(w)}
                     </option>
                   ))}
                 </select>
+                <button
+                  type="submit"
+                  disabled={busyAction}
+                  className="btn-ink-pill col-span-5 sm:col-span-3 py-2.5 px-4 text-[12.5px] inline-flex items-center justify-center gap-1.5"
+                >
+                  <Plus className="h-3.5 w-3.5" /> {t('কর্মী যুক্ত করুন', 'Add Worker')}
+                </button>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  value={newWorker.home_lat}
-                  onChange={(e) => setNewWorker({ ...newWorker, home_lat: e.target.value })}
-                  placeholder={t('বাসার Lat', 'Home Lat')}
-                  className="soft-input px-3 py-2 font-num"
-                />
-                <input
-                  value={newWorker.home_lng}
-                  onChange={(e) => setNewWorker({ ...newWorker, home_lng: e.target.value })}
-                  placeholder={t('বাসার Lng', 'Home Lng')}
-                  className="soft-input px-3 py-2 font-num"
-                />
+            </form>
+
+            {workerGrants.length > 0 && (
+              <div className="space-y-2 pt-1">
+                {workerGrants.map((wg) => (
+                  <div key={wg.id} className="rounded-2xl bg-[#F7F6F2] px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-semibold text-[#14161F] truncate">{wg.account_name || wg.email}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            wg.user_id ? 'bg-[#F0F9F4] text-[#1F7A54]' : 'bg-[#FDF6DF] text-[#9A6F00]'
+                          }`}
+                        >
+                          {wg.user_id ? t('সক্রিয়', 'Active') : t('সাইনআপ বাকি', 'Invited')}
+                        </span>
+                      </div>
+                      <div className="text-[11.5px] text-[#6E7280] truncate">
+                        {wg.email} · {wg.area_name_bn || 'ত্রিশাল'} ({wardLabel(wg.assigned_ward_no || 1)}) · {wg.total_submissions || 0} {t('এন্ট্রি', 'entries')}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api.revokeWorkspaceMember(wg.id);
+                        loadAll();
+                      }}
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-[#B42318] border border-[#14161F]/[0.08] hover:bg-[#FDF2F2]"
+                      title={t('এক্সেস বাতিল', 'Revoke')}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
               </div>
-              {workerMsg && <div className="font-bold text-emerald-700">{workerMsg}</div>}
-              <button type="submit" className="w-full btn-ink-pill py-3 flex items-center justify-center gap-2">
-                {t('সংরক্ষণ করুন', 'Save Worker')} <ArrowRight className="h-4 w-4 text-[#FFD52E]" />
+            )}
+          </section>
+
+          {/* Active Password Reset Codes for THIS workspace's members */}
+          {wsResets.length > 0 && (
+            <section className="soft-card p-5 space-y-2.5">
+              <div className="flex items-center gap-2 text-[14px] font-bold text-[#14161F]">
+                <KeyRound className="h-4 w-4 text-[#9A6F00]" />
+                {t('পাসওয়ার্ড রিসেট কোড (এই ওয়ার্কস্পেস)', 'Active Password Reset Codes')}
+              </div>
+              {wsResets.map((r) => (
+                <div key={r.id} className="rounded-xl bg-[#FDF6DF] px-3.5 py-2 flex items-center justify-between text-[12.5px]">
+                  <span className="font-medium text-[#14161F] truncate">{r.email}</span>
+                  <span className="font-num font-bold tracking-widest text-[#14161F] bg-white px-2.5 py-0.5 rounded-lg">{r.code}</span>
+                </div>
+              ))}
+            </section>
+          )}
+
+          {/* Trishal Union / Pourashava Ward Count Settings */}
+          <section className="soft-card p-5 space-y-3">
+            <h3 className="text-[14px] font-bold text-[#14161F]">
+              {t('ইউনিয়ন ও পৌরসভা ওয়ার্ড সংখ্যা', 'Union & Pourashava Ward Counts')}
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {areas.map((a) => (
+                <div key={a.id} className="rounded-2xl bg-[#F7F6F2] px-3.5 py-2 flex items-center justify-between">
+                  <span className="text-[12.5px] font-medium text-[#14161F] truncate">{areaName(a)}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (a.wards <= 1) return;
+                        await api.updateAreaWards(a.id, a.wards - 1);
+                        loadAll();
+                      }}
+                      className="h-7 w-7 rounded-full bg-white border border-[#14161F]/[0.08] font-bold text-xs hover:bg-[#14161F] hover:text-white transition"
+                    >
+                      −
+                    </button>
+                    <span className="font-num w-5 text-center text-[13px] font-bold">{a.wards}</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (a.wards >= 30) return;
+                        await api.updateAreaWards(a.id, a.wards + 1);
+                        loadAll();
+                      }}
+                      className="h-7 w-7 rounded-full bg-white border border-[#14161F]/[0.08] font-bold text-xs hover:bg-[#14161F] hover:text-white transition"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ==================== TAB: SUPER ADMIN EXCLUSIVE (fardintanvir286@gmail.com ONLY!) ==================== */}
+      {isSuper && tab === 'super' && (
+        <div className="space-y-5">
+          <section className="soft-card p-5 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="ink-icon-tile h-10 w-10">
+                <Shield className="h-4 w-4 text-[#E9B424]" />
+              </div>
+              <div>
+                <h2 className="text-[16px] font-bold text-[#14161F]">
+                  {t('মাস্টার অ্যাডমিন কন্ট্রোল', 'Master Admin Control')}
+                </h2>
+                <p className="text-[12px] text-[#6E7280]">
+                  {t(
+                    'নতুন অ্যাডমিন ইমেইল যুক্ত করলে তার জন্য সম্পূর্ণ আলাদা ডাটা স্পেস (ওয়ার্কস্পেস) তৈরি হবে।',
+                    'Granting Admin access creates an isolated data workspace for that email.'
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleGrantAdmin} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+              <input
+                type="email"
+                required
+                value={newAdminEmail}
+                onChange={(e) => setNewAdminEmail(e.target.value)}
+                placeholder="newadmin@gmail.com"
+                className="soft-input sm:col-span-4 px-3.5 py-2.5 text-[13px]"
+              />
+              <input
+                type="text"
+                value={newAdminWsName}
+                onChange={(e) => setNewAdminWsName(e.target.value)}
+                placeholder={t('ওয়ার্কস্পেসের নাম (যেমন: ধানীখোলা টিম)', 'Workspace Name (optional)')}
+                className="soft-input sm:col-span-4 px-3.5 py-2.5 text-[13px]"
+              />
+              <input
+                type="text"
+                value={newAdminNote}
+                onChange={(e) => setNewAdminNote(e.target.value)}
+                placeholder={t('নোট', 'Note')}
+                className="soft-input sm:col-span-2 px-3.5 py-2.5 text-[13px]"
+              />
+              <button
+                type="submit"
+                disabled={busyAction}
+                className="btn-ink-pill sm:col-span-2 py-2.5 px-4 text-[12.5px] inline-flex items-center justify-center gap-1.5"
+              >
+                <Plus className="h-3.5 w-3.5" /> {t('অ্যাডমিন দিন', 'Grant')}
               </button>
             </form>
-          </div>
-        </div>
-      )}
+          </section>
 
-      {/* TAB 5: AUDIT LOG */}
-      {activeTab === 'audit' && (
-        <div className="soft-card p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-extrabold text-[#1C1C2B]">{t('অডিট লগ', 'Audit Log')}</h3>
-            <button
-              onClick={() => api.getAuditLogs().then((r) => setAuditLogs(r.logs))}
-              className="rounded-full bg-[#EEF0F5] px-3 py-1 text-xs font-bold text-[#1C1C2B]"
-            >
-              {t('রিফ্রেশ', 'Refresh')}
-            </button>
-          </div>
-          <div className="space-y-2">
-            {auditLogs.map((log) => (
-              <div
-                key={log.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#F4F6FA] px-3.5 py-2.5 text-xs"
-              >
-                <div>
-                  <span className="rounded-full bg-[#1C1C2B] px-2 py-0.5 font-num text-[10px] font-bold text-[#FFD52E] mr-2">
-                    {log.action}
-                  </span>
-                  <span className="text-[#1C1C2B] font-medium">{log.summary_bn}</span>
-                </div>
-                <span className="font-num text-[10px] text-[#8A8D9F]">{formatTimeBn(log.created_at)}</span>
+          {/* All Isolated Workspaces & Admins */}
+          <section className="soft-card p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[14.5px] font-bold text-[#14161F]">
+                {t('অনুমোদিত অ্যাডমিন ও আলাদা ডাটা স্পেস', 'Authorized Admins & Isolated Workspaces')}
+              </h3>
+              <span className="font-num text-[12px] text-[#6E7280]">{adminGrants.filter((g) => g.is_active).length}</span>
+            </div>
+
+            {adminGrants.filter((g) => g.is_active).length === 0 ? (
+              <p className="text-[12.5px] text-[#6E7280] py-4 text-center">
+                {t('এখনো অন্য কোনো অ্যাডমিন ইমেইল যুক্ত করা হয়নি।', 'No other Admin emails granted yet.')}
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {adminGrants
+                  .filter((g) => g.is_active)
+                  .map((g) => {
+                    const ws = allWorkspaces.find((w) => w.id === g.workspace_id);
+                    return (
+                      <div key={g.id} className="rounded-2xl bg-[#F7F6F2] p-3.5 flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[13.5px] font-bold text-[#14161F]">{g.workspace_name}</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                g.user_id ? 'bg-[#F0F9F4] text-[#1F7A54]' : 'bg-[#FDF6DF] text-[#9A6F00]'
+                              }`}
+                            >
+                              {g.user_id ? t('অ্যাকাউন্ট সক্রিয়', 'Active') : t('সাইনআপ বাকি', 'Pre-Authorized')}
+                            </span>
+                          </div>
+                          <div className="text-[12px] text-[#6E7280]">
+                            {g.email} {g.account_name ? `(${g.account_name})` : ''}
+                          </div>
+                          {ws && (
+                            <div className="mt-1 text-[11px] text-[#4A4D5A] font-num">
+                              {t('তালিকা', 'Records')}: {ws.beneficiaries_count} · {t('সাব-অ্যাডমিন', 'Sub-Admins')}: {ws.sub_admins_count} · {t('কর্মী', 'Workers')}: {ws.workers_count}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleSwitchWorkspace(g.workspace_id);
+                              setTab('map');
+                            }}
+                            className="btn-ghost-pill px-3 py-1.5 text-[11.5px]"
+                          >
+                            {t('ডাটা দেখুন', 'Inspect')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.revokeAdminAccess(g.id);
+                              loadAll();
+                            }}
+                            className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-[#B42318] border border-[#14161F]/[0.08] hover:bg-[#FDF2F2]"
+                            title={t('অ্যাডমিন বাতিল', 'Revoke Admin')}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
               </div>
-            ))}
-          </div>
+            )}
+          </section>
+
+          {superResets.length > 0 && (
+            <section className="soft-card p-5 space-y-2.5">
+              <div className="flex items-center gap-2 text-[14px] font-bold text-[#14161F]">
+                <KeyRound className="h-4 w-4 text-[#9A6F00]" />
+                {t('সব সক্রিয় পাসওয়ার্ড রিসেট কোড', 'All Active Password Reset Codes')}
+              </div>
+              {superResets.map((r) => (
+                <div key={r.id} className="rounded-xl bg-[#FDF6DF] px-3.5 py-2 flex items-center justify-between text-[12.5px]">
+                  <span className="font-medium text-[#14161F] truncate">{r.email}</span>
+                  <span className="font-num font-bold tracking-widest text-[#14161F] bg-white px-2.5 py-0.5 rounded-lg">{r.code}</span>
+                </div>
+              ))}
+            </section>
+          )}
         </div>
       )}
 
-      {/* RICH BENEFICIARY LOCATION POPUP MODAL (Opens when clicking any Location Pin on Map!) */}
+      {/* ==================== TAB: AUDIT LOG ==================== */}
+      {tab === 'audit' && (
+        <div className="space-y-2">
+          {auditLogs.length === 0 ? (
+            <div className="soft-card p-8 text-center text-[13px] text-[#6E7280]">{t('কোনো লগ নেই।', 'No audit logs yet.')}</div>
+          ) : (
+            auditLogs.map((log) => (
+              <div key={log.id} className="soft-card-sm px-4 py-3 flex items-start justify-between gap-3">
+                <div>
+                  <div className="font-num text-[10.5px] font-semibold uppercase tracking-wide text-[#6E7280]">{log.action}</div>
+                  <div className="text-[13px] text-[#14161F] mt-0.5">{log.summary_bn}</div>
+                </div>
+                <span className="text-[11px] text-[#6E7280] shrink-0">{log.actor_name}</span>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* ==================== LOCATION PIN DETAILS POPUP MODAL ==================== */}
       {popupOpen && selectedBeneficiary && (
         <div
-          className="fixed inset-0 z-[1000] bg-[#1C1C2B]/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-[900] bg-[#14161F]/40 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setPopupOpen(false)}
         >
           <div
-            className="w-full sm:max-w-lg max-h-[88vh] overflow-y-auto rounded-t-[28px] sm:rounded-[28px] bg-white p-5 shadow-2xl space-y-4"
+            className="w-full sm:max-w-lg bg-white rounded-t-[28px] sm:rounded-[26px] max-h-[88vh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Header */}
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#FFD52E] text-[#1C1C2B]">
-                  <MapPin className="h-6 w-6" />
+                <div className="ink-icon-tile h-10 w-10 shrink-0">
+                  <MapPin className="h-4 w-4 text-[#E9B424]" />
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <h3 className="text-lg font-extrabold text-[#1C1C2B] truncate">{selectedBeneficiary.full_name}</h3>
-                    <span className="rounded-full bg-[#1C1C2B] px-2 py-0.5 font-num text-[11px] font-bold text-[#FFD52E]">
+                    <h3 className="text-[16px] font-bold text-[#14161F] truncate">{selectedBeneficiary.full_name}</h3>
+                    <span
+                      className={`font-num rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                        selectedBeneficiary.trust_score >= 80 ? 'bg-[#F0F9F4] text-[#1F7A54]' : 'bg-[#FDF2F2] text-[#B42318]'
+                      }`}
+                    >
                       {selectedBeneficiary.trust_score}%
                     </span>
                   </div>
-                  <div className="text-xs text-[#8A8D9F]">
+                  <p className="text-[12px] text-[#6E7280] truncate">
                     {selectedBeneficiary.father_or_husband} ·{' '}
-                    {lookupAreaName(selectedBeneficiary.area_id, selectedBeneficiary.area_name_bn, selectedBeneficiary.area_name_en)},{' '}
+                    {areaName(areas.find((a) => a.id === selectedBeneficiary.area_id), selectedBeneficiary.area_name_bn, selectedBeneficiary.area_name_en)},{' '}
                     {wardLabel(selectedBeneficiary.ward_no)}
-                  </div>
+                  </p>
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setPopupOpen(false)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-[#EEF0F5] text-[#1C1C2B] hover:bg-[#1C1C2B] hover:text-white transition"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-[#F4F3EF] text-[#14161F] hover:bg-[#14161F] hover:text-white transition"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            {/* PRIMARY ACTION ROW: 'ভিজিট' (Live Route Navigation) + Rooftop Zoom */}
-            <div className="grid grid-cols-2 gap-2.5">
+            {/* Primary Visit + HD Roof Zoom Actions */}
+            <div className="grid grid-cols-5 gap-2">
               <button
+                type="button"
                 onClick={() => handleStartVisit(selectedBeneficiary)}
-                className="btn-ink-pill py-3 px-4 text-xs flex items-center justify-center gap-2"
+                className="btn-ink-pill col-span-3 py-2.5 text-[13px] inline-flex items-center justify-center gap-2"
               >
-                <Navigation className="h-4 w-4 text-[#FFD52E]" /> {t('ভিজিট (রাস্তা দেখুন)', 'Visit (Route)')}
+                <Navigation className="h-4 w-4 text-[#E9B424]" />
+                {t('ভিজিট (রাস্তা দেখুন)', 'Visit (Navigate)')}
               </button>
               <button
+                type="button"
                 onClick={() => {
                   setPopupOpen(false);
-                  setZoomTarget({ lat: selectedBeneficiary.lat, lng: selectedBeneficiary.lng, zoom: 21, ts: Date.now() });
+                  setTab('map');
+                  setFocusTarget({ lat: selectedBeneficiary.lat, lng: selectedBeneficiary.lng, zoom: 21, ts: Date.now() });
                 }}
-                className="btn-sun-pill py-3 px-4 text-xs flex items-center justify-center gap-1.5"
+                className="btn-ghost-pill col-span-2 py-2.5 text-[12px]"
               >
-                <Crosshair className="h-4 w-4" /> {t('ছাদ জুম (HD)', 'Rooftop HD')}
+                {t('ছাদ জুম (HD)', 'HD Roof')}
               </button>
             </div>
 
-            {/* Form Details Grid */}
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <div className="rounded-2xl bg-[#F4F6FA] p-3">
-                <div className="text-[10px] text-[#8A8D9F]">{t('গ্রাম / পাড়া ও হোল্ডিং', 'Village & Holding')}</div>
-                <div className="font-bold text-[#1C1C2B] mt-0.5">
-                  {selectedBeneficiary.para_village} {selectedBeneficiary.holding_no}
-                </div>
+            {/* Submitted Form Details */}
+            <div className="rounded-2xl bg-[#F7F6F2] p-4 space-y-2 text-[12.5px]">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#6E7280] mb-1">
+                {t('সাবমিটকৃত ফর্মের তথ্য', 'Submitted Form Details')}
               </div>
-              <div className="rounded-2xl bg-[#F4F6FA] p-3">
-                <div className="text-[10px] text-[#8A8D9F]">{t('ধরন ও ঘর', 'Category & House')}</div>
-                <div className="font-bold text-[#1C1C2B] mt-0.5">
-                  {selectedBeneficiary.category} · {selectedBeneficiary.house_type}
-                </div>
-              </div>
-              <div className="rounded-2xl bg-[#FFFCE6] p-3">
-                <div className="text-[10px] text-[#8A8D9F]">{t('প্রায়োরিটি স্কোর', 'Priority Score')}</div>
-                <div className="font-num text-sm font-extrabold text-[#1C1C2B] mt-0.5">
-                  {selectedBeneficiary.priority_score} / 100
-                </div>
-              </div>
-              <div className="rounded-2xl bg-[#F4F6FA] p-3">
-                <div className="text-[10px] text-[#8A8D9F]">{t('সরকারি সহায়তা', 'Govt Aid')}</div>
-                <div className="font-bold text-[#1C1C2B] mt-0.5">{aidLabel(selectedBeneficiary.govt_aid_status)}</div>
-              </div>
-            </div>
-
-            {selectedBeneficiary.govt_aid_detail && (
-              <div className="rounded-2xl bg-[#FFF9DB] px-3.5 py-2.5 text-xs text-[#1C1C2B] font-medium">
-                {selectedBeneficiary.govt_aid_program ? `${selectedBeneficiary.govt_aid_program}: ` : ''}
-                {selectedBeneficiary.govt_aid_detail}
-              </div>
-            )}
-
-            {/* Collector Verification Telemetry */}
-            <div className="grid grid-cols-3 gap-2 text-center text-xs">
-              <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
-                <div className="text-[10px] text-[#8A8D9F]">{t('অবস্থান', 'Dwell')}</div>
-                <div className="font-num font-bold text-[#1C1C2B]">{selectedBeneficiary.dwell_seconds}s</div>
-              </div>
-              <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
-                <div className="text-[10px] text-[#8A8D9F]">{t('পদক্ষেপ', 'Steps')}</div>
-                <div className="font-num font-bold text-[#1C1C2B]">{selectedBeneficiary.steps_since_last_entry ?? 0}</div>
-              </div>
-              <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
-                <div className="text-[10px] text-[#8A8D9F]">{t('নিজ বাসা হতে', 'From Home')}</div>
-                <div className={`font-num font-bold ${selectedBeneficiary.near_worker_home ? 'text-red-600' : 'text-[#1C1C2B]'}`}>
-                  {formatDist(selectedBeneficiary.distance_from_worker_home_m)}
-                </div>
+              <div className="grid grid-cols-2 gap-y-1.5 gap-x-3">
+                <span className="text-[#6E7280]">{t('গ্রাম / পাড়া', 'Village')}</span>
+                <span className="font-semibold text-[#14161F]">
+                  {selectedBeneficiary.para_village}
+                  {selectedBeneficiary.holding_no ? ` · #${selectedBeneficiary.holding_no}` : ''}
+                </span>
+                <span className="text-[#6E7280]">{t('ধরন ও ঘর', 'Category / House')}</span>
+                <span className="font-semibold text-[#14161F]">{selectedBeneficiary.category} · {selectedBeneficiary.house_type}</span>
+                <span className="text-[#6E7280]">{t('প্রায়োরিটি', 'Priority')}</span>
+                <span className="font-num font-bold text-[#14161F]">{selectedBeneficiary.priority_score} / 100</span>
+                <span className="text-[#6E7280]">{t('সরকারি সহায়তা', 'Govt Aid')}</span>
+                <span className="font-semibold text-[#14161F]">{selectedBeneficiary.govt_aid_status}</span>
+                {selectedBeneficiary.phone && (
+                  <>
+                    <span className="text-[#6E7280]">{t('মোবাইল', 'Phone')}</span>
+                    <span className="font-num font-semibold text-[#14161F]">{selectedBeneficiary.phone}</span>
+                  </>
+                )}
+                {selectedBeneficiary.nid && (
+                  <>
+                    <span className="text-[#6E7280]">NID</span>
+                    <span className="font-num font-semibold text-[#14161F]">{selectedBeneficiary.nid}</span>
+                  </>
+                )}
+                <span className="text-[#6E7280]">{t('তথ্য সংগ্রহকারী', 'Collector')}</span>
+                <span className="font-semibold text-[#14161F]">{selectedBeneficiary.worker_name}</span>
               </div>
             </div>
 
-            {/* Fraud Flags */}
+            {/* Anti-Fraud Telemetry */}
+            <div className="grid grid-cols-2 gap-2 text-[12px]">
+              <div className="rounded-xl bg-[#F7F6F2] px-3 py-2">
+                <div className="text-[10.5px] text-[#6E7280]">{t('অবস্থান / ফর্ম সময়', 'Dwell / Form')}</div>
+                <div className="font-num font-bold text-[#14161F]">
+                  {selectedBeneficiary.dwell_seconds}s / {selectedBeneficiary.form_fill_seconds}s
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#F7F6F2] px-3 py-2">
+                <div className="text-[10.5px] text-[#6E7280]">{t('পদক্ষেপ', 'Steps')}</div>
+                <div className="font-num font-bold text-[#14161F]">{selectedBeneficiary.steps_since_last_entry}</div>
+              </div>
+            </div>
+
             {selectedBeneficiary.fraud_flags.length > 0 && (
               <div className="space-y-1.5">
                 {selectedBeneficiary.fraud_flags.map((f, i) => (
-                  <div key={i} className="rounded-2xl bg-red-50 border border-red-200 p-2.5 text-xs">
-                    <div className="font-bold text-red-700">{lang === 'bn' ? f.title_bn : f.code}</div>
-                    <div className="text-[11px] text-red-600/90 mt-0.5">{f.detail_bn}</div>
+                  <div key={i} className="rounded-xl bg-[#FDF2F2] px-3 py-2 text-[12px] text-[#B42318]">
+                    <div className="font-bold">{f.title_bn}</div>
+                    <div className="text-[#4A4D5A] text-[11.5px]">{f.detail_bn}</div>
                   </div>
                 ))}
               </div>
             )}
 
-            {/* Watermarked House Photo */}
             {selectedBeneficiary.house_photo_path && (
               <img
                 src={selectedBeneficiary.house_photo_path}
-                alt={t('বাড়ির ছবি', 'House photo')}
-                className="w-full rounded-2xl shadow-card object-cover"
+                alt={selectedBeneficiary.full_name}
+                className="w-full h-44 object-cover rounded-2xl border border-[#14161F]/[0.06]"
               />
             )}
 
-            <div className="text-[11px] text-[#8A8D9F] font-num">
-              {t('তথ্যদাতা', 'Collector')}: {selectedBeneficiary.worker_name} · {selectedBeneficiary.phone || '—'} ·{' '}
-              {formatTimeBn(selectedBeneficiary.created_at)}
+            <input
+              value={adminNote}
+              onChange={(e) => setAdminNote(e.target.value)}
+              placeholder={t('অ্যাডমিন নোট...', 'Admin note...')}
+              className="soft-input w-full px-3.5 py-2.5 text-[13px]"
+            />
+
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => handleVerify('approved')}
+                className="rounded-full bg-[#1F7A54] text-white py-2.5 text-[12px] font-semibold inline-flex items-center justify-center gap-1 hover:brightness-95"
+              >
+                <Check className="h-3.5 w-3.5" /> {t('অনুমোদন', 'Approve')}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleVerify('flagged')}
+                className="btn-sun-pill py-2.5 text-[12px]"
+              >
+                {t('ফ্ল্যাগ', 'Flag')}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleVerify('rejected')}
+                className="btn-ghost-pill py-2.5 text-[12px]"
+              >
+                {t('বাতিল', 'Reject')}
+              </button>
             </div>
 
-            {/* Admin Actions */}
-            <div className="space-y-2.5 pt-2 border-t border-[#EEF0F5]">
-              <input
-                type="text"
-                value={adminNote}
-                onChange={(e) => setAdminNote(e.target.value)}
-                placeholder={t('অ্যাডমিন নোট লিখুন...', 'Admin note...')}
-                className="soft-input w-full px-3.5 py-2.5 text-xs"
-              />
-              <div className="grid grid-cols-3 gap-2 text-xs">
-                <button
-                  disabled={verifying}
-                  onClick={() => handleVerify('approved')}
-                  className="btn-ink-pill py-2.5"
-                >
-                  {t('অনুমোদন', 'Approve')}
-                </button>
-                <button
-                  disabled={verifying}
-                  onClick={() => handleVerify('flagged')}
-                  className="btn-sun-pill py-2.5"
-                >
-                  {t('ফ্ল্যাগ', 'Flag')}
-                </button>
-                <button
-                  disabled={verifying}
-                  onClick={() => handleVerify('rejected')}
-                  className="rounded-full bg-[#EEF0F5] py-2.5 font-bold text-red-600 hover:bg-red-100 transition"
-                >
-                  {t('বাতিল', 'Reject')}
-                </button>
-              </div>
+            <div className="flex items-center gap-2">
               <button
-                disabled={verifying}
+                type="button"
                 onClick={handlePeerVerify}
-                className="w-full rounded-full bg-[#F4F6FA] py-2 text-xs font-bold text-[#1C1C2B] hover:bg-[#EAECEF] transition"
+                className="btn-ghost-pill flex-1 py-2 text-[12px] inline-flex items-center justify-center gap-1.5"
               >
-                {selectedBeneficiary.peer_verified
-                  ? t('ক্রস-চেক সম্পন্ন ✓', 'Cross-Checked ✓')
-                  : t('ক্রস-চেক মার্ক করুন', 'Mark Cross-Check')}
+                <CheckCircle2 className="h-3.5 w-3.5 text-[#1F7A54]" />
+                {selectedBeneficiary.peer_verified ? t('ক্রস-চেক সম্পন্ন', 'Cross-Checked') : t('ক্রস-চেক মার্ক করুন', 'Mark Cross-Check')}
               </button>
+              <a
+                href={`https://www.google.com/maps/dir/?api=1&destination=${selectedBeneficiary.lat},${selectedBeneficiary.lng}&travelmode=driving`}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-ghost-pill px-3.5 py-2 text-[12px] inline-flex items-center gap-1"
+              >
+                Google <ExternalLink className="h-3 w-3" />
+              </a>
             </div>
           </div>
         </div>
       )}
 
-      {/* SIGNATURE FLOATING DARK PILL BOTTOM NAVIGATION BAR (Exact Reference Match!) */}
-      <nav className="md:hidden fixed bottom-3 left-4 right-4 z-[900] rounded-full bg-[#1C1C2B] px-2 py-2 shadow-pill flex items-center justify-around">
-        {(
-          [
-            ['map', t('ম্যাপ', 'Map'), MapIcon],
-            ['list', t('তালিকা', 'List'), List],
-            ['public', t('রিপোর্ট', 'Report'), FileText],
-            ['workers', t('কর্মী', 'Team'), Users],
-            ['audit', t('লগ', 'Log'), History]
-          ] as const
-        ).map(([id, label, Icon]) => {
-          const active = activeTab === id;
-          return (
-            <button
-              key={id}
-              onClick={() => setActiveTab(id)}
-              className={`flex items-center gap-1.5 rounded-full px-3 py-2 text-[11px] font-bold transition ${
-                active ? 'bg-white/15 text-white' : 'text-white/55 hover:text-white'
-              }`}
-            >
-              <Icon className={`h-4 w-4 ${active ? 'text-[#FFD52E]' : ''}`} />
-              {active && <span>{label}</span>}
-            </button>
-          );
-        })}
+      {/* ==================== FLOATING DARK PILL BOTTOM NAV BAR ==================== */}
+      <nav className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[600] max-w-[calc(100vw-24px)]">
+        <div className="floating-nav-pill px-2 py-1.5 flex items-center gap-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`flex items-center gap-1.5 rounded-full transition px-3 py-2 text-[12px] font-semibold whitespace-nowrap focus:outline-none ${
+                  active ? 'bg-white/[0.14] text-white' : 'text-white/60 hover:text-white'
+                }`}
+              >
+                <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-[#E9B424]' : ''}`} />
+                {active && <span>{item.label}</span>}
+              </button>
+            );
+          })}
+        </div>
       </nav>
     </div>
   );

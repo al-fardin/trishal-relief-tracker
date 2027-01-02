@@ -38,6 +38,11 @@ export async function createStore({ dbPath, databaseUrl = process.env.DATABASE_U
     }
     await pool.query(`ALTER TABLE workers ADD COLUMN IF NOT EXISTS admin_status TEXT NOT NULL DEFAULT 'approved'`);
     await pool.query(`ALTER TABLE workers ADD COLUMN IF NOT EXISTS request_note TEXT DEFAULT ''`);
+    await pool.query(`ALTER TABLE workers ADD COLUMN IF NOT EXISTS email TEXT DEFAULT ''`);
+    await pool.query(`ALTER TABLE workers ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'ws-master'`);
+    await pool.query(`ALTER TABLE field_sessions ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'ws-master'`);
+    await pool.query(`ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'ws-master'`);
+    await pool.query(`ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'ws-master'`);
 
     return {
       engine: 'supabase-postgres',

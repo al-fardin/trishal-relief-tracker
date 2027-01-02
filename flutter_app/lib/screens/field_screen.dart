@@ -16,7 +16,7 @@ import '../theme.dart';
 /// until Finish, streams live movement directly to Admin Map, and includes Union/Pourashava + Dynamic Ward in the form!
 class FieldScreen extends StatefulWidget {
   final LangController lang;
-  final WorkerModel user;
+  final AuthUserModel user;
   final SessionModel? initialSession;
 
   const FieldScreen({
@@ -187,7 +187,6 @@ class _FieldScreenState extends State<FieldScreen> {
 
     try {
       final ses = await ApiService.startSession(
-        workerId: widget.user.id,
         areaId: _selectedAreaId,
         wardNo: _selectedWard,
         lat: pos.latitude,

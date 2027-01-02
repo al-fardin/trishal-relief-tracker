@@ -1,698 +1,553 @@
-import { ArrowRight, Camera, Clock, Footprints, Navigation, Play, RefreshCw, Square, Wifi, WifiOff } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../lib/api';
-import { captureWatermarkedFrame, generateDemoHouseProofPhoto, haversineMeters } from '../lib/geo';
-import { useLang } from '../lib/i18n';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  enqueueLocation,
-  enqueueSubmission,
-  flushOfflineQueues,
-  getQueuedLocations,
-  getQueuedSubmissions
-} from '../lib/offlineQueue';
-import type { Area, Beneficiary, FieldSession, GovtAidStatus, LocationPoint, Worker } from '../types';
+  ArrowRight,
+  Camera,
+  CheckCircle2,
+  ClipboardList,
+  Compass,
+  Play,
+  RefreshCw,
+  Square,
+  WifiOff
+} from 'lucide-react';
+import { api } from '../lib/api';
+import { haversineMeters } from '../lib/geo';
+import { useI18n } from '../lib/i18n';
+import { enqueueLocation, enqueueSubmission, flushOfflineQueues, getQueuedLocations, getQueuedSubmissions } from '../lib/offlineQueue';
+import type { Area, AuthUser, FieldSession, GovtAidStatus, LocationPoint } from '../types';
 
-const CATEGORIES: Array<[string, string]> = [
-  ['বিধবা', 'Widow'],
-  ['বয়স্ক ও অসহায়', 'Elderly'],
-  ['প্রতিবন্ধী', 'Disabled'],
-  ['দিনমজুর', 'Day Laborer'],
-  ['অতি দরিদ্র', 'Extreme Poor']
-];
+const CATEGORIES = ['বিধবা', 'বয়স্ক ও অসহায়', 'প্রতিবন্ধী', 'দিনমজুর', 'অতি দরিদ্র', 'নদীভাঙন / গৃহহীন', 'অন্যান্য'];
+const HOUSE_TYPES = ['ঝুপড়ি / ভাঙা ঘর', 'জীর্ণ কাঁচা ঘর', 'কাঁচা ঘর', 'আধাপাকা ঘর', 'পাকা ঘর'];
 
-const HOUSE_TYPES: Array<[string, string]> = [
-  ['ঝুপড়ি / ভাঙা ঘর', 'Shack / Broken'],
-  ['জীর্ণ কাঁচা ঘর', 'Worn Mud/Tin'],
-  ['কাঁচা ঘর', 'Tin / Mud'],
-  ['আধাপাকা ঘর', 'Semi-Brick'],
-  ['পাকা ঘর', 'Brick']
-];
-
-const GOVT_AID_PROGRAMS: Array<[string, string]> = [
-  ['বয়স্ক ভাতা', 'Old Age Allowance'],
-  ['বিধবা ভাতা', 'Widow Allowance'],
-  ['প্রতিবন্ধী ভাতা', 'Disability Allowance'],
-  ['ভিজিডি / ভিজিএফ', 'VGD / VGF'],
-  ['টিসিবি কার্ড', 'TCB Card'],
-  ['অন্যান্য', 'Other']
-];
-
-function formatDuration(sec: number) {
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+interface Props {
+  user: AuthUser;
+  initialSession?: FieldSession | null;
 }
 
-interface FieldAppProps {
-  user: Worker;
-  initialSession: FieldSession | null;
-}
-
-/**
- * Normal User / Field Collector Screen — Light Minimalist UI matching reference image
- * - Strictly NO MAP shown to normal user
- * - Includes Union/Pourashava + Dynamic Ward selectors directly inside the Data Entry Form
- * - Silent GPS & walked-distance measurement from Start until Finish, streamed live to Admin
- */
-export function FieldApp({ user, initialSession }: FieldAppProps) {
-  const { lang, t, areaName, wardLabel, formatDist } = useLang();
-
+export function FieldApp({ user, initialSession = null }: Props) {
+  const { t, areaName, wardLabel, formatDist } = useI18n();
   const [areas, setAreas] = useState<Area[]>([]);
   const [session, setSession] = useState<FieldSession | null>(initialSession);
+  const [selectedAreaId, setSelectedAreaId] = useState<string>(initialSession?.area_id || user.assigned_area_id || 'trishal-pourashava');
+  const [selectedWard, setSelectedWard] = useState<number>(initialSession?.ward_no || user.assigned_ward_no || 1);
 
-  // Selected Union/Pourashava + Ward INSIDE the form!
-  const [selectedAreaId, setSelectedAreaId] = useState<string>(user.assigned_area_id || 'trishal-pourashava');
-  const [selectedWard, setSelectedWard] = useState<number>(user.assigned_ward_no || 1);
-
-  const [gpsMode, setGpsMode] = useState<'real' | 'simulator'>('real');
-  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; accuracy: number } | null>(() =>
-    user.last_lat != null && user.last_lng != null
-      ? { lat: user.last_lat, lng: user.last_lng, accuracy: 10 }
-      : user.area_center_lat != null && user.area_center_lng != null
-      ? { lat: user.area_center_lat, lng: user.area_center_lng, accuracy: 10 }
-      : null
-  );
-  const [gpsError, setGpsError] = useState('');
-  const [walkedMeters, setWalkedMeters] = useState<number>(initialSession?.total_distance_m || 0);
-  const [shiftSeconds, setShiftSeconds] = useState(0);
-  const [dwellSeconds, setDwellSeconds] = useState(0);
-  const [stepsCount, setStepsCount] = useState(0);
-  const [entriesInShift, setEntriesInShift] = useState<number>(initialSession?.submissions_count || 0);
-  const [motionChecked, setMotionChecked] = useState(false);
-  const [finishedSummary, setFinishedSummary] = useState<{
-    distanceM: number;
-    durationSec: number;
-    entries: number;
-  } | null>(null);
-
-  const [simulateOffline, setSimulateOffline] = useState(false);
-  const [queuedCount, setQueuedCount] = useState(0);
-
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const [cameraOpen, setCameraOpen] = useState(false);
-  const [housePhoto, setHousePhoto] = useState<string | null>(null);
-  const [photoMeta, setPhotoMeta] = useState<{ lat: number; lng: number; capturedAt: string } | null>(null);
-
-  const formStartTimeRef = useRef<number | null>(null);
-  const shiftStartRef = useRef<number | null>(initialSession ? new Date(initialSession.started_at).getTime() : null);
-
-  const [form, setForm] = useState({
-    full_name: '',
-    father_or_husband: '',
-    nid: '',
-    phone: '',
-    family_members: '4',
-    monthly_income: '',
-    category: 'বিধবা',
-    house_type: 'জীর্ণ কাঁচা ঘর',
-    earner_status: 'none',
-    land_status: 'homestead_only',
-    govt_aid_status: 'never' as GovtAidStatus,
-    govt_aid_program: '',
-    govt_aid_detail: '',
-    para_village: '',
-    holding_no: '',
-    notes: '',
-    collector_declaration: true
+  const [isTracking, setIsTracking] = useState(Boolean(initialSession));
+  const [simMode, setSimMode] = useState(false);
+  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; accuracy: number } | null>(() => {
+    const lat = user.last_lat || user.area_center_lat || 24.5778;
+    const lng = user.last_lng || user.area_center_lng || 90.3948;
+    return { lat, lng, accuracy: 10 };
   });
+
+  const [walkedMeters, setWalkedMeters] = useState<number>(initialSession?.total_distance_m || 0);
+  const [shiftSeconds, setShiftSeconds] = useState<number>(0);
+  const [dwellSeconds, setDwellSeconds] = useState<number>(0);
+  const [stepsSinceLast, setStepsSinceLast] = useState<number>(0);
+  const [entriesInShift, setEntriesInShift] = useState<number>(initialSession?.submissions_count || 0);
+  const [motionChecked, setMotionChecked] = useState<boolean>(false);
+  const [queueCount, setQueueCount] = useState<number>(0);
+  const [gpsError, setGpsError] = useState<string | null>(null);
+  const [finishSummary, setFinishSummary] = useState<string | null>(null);
+
+  const [formStartedAt, setFormStartedAt] = useState<number | null>(null);
+  const [fullName, setFullName] = useState('');
+  const [fatherOrHusband, setFatherOrHusband] = useState('');
+  const [nid, setNid] = useState('');
+  const [benPhone, setBenPhone] = useState('');
+  const [familyMembers, setFamilyMembers] = useState(4);
+  const [monthlyIncome, setMonthlyIncome] = useState(0);
+  const [category, setCategory] = useState(CATEGORIES[0]);
+  const [houseType, setHouseType] = useState(HOUSE_TYPES[1]);
+  const [earnerStatus, setEarnerStatus] = useState('none');
+  const [landStatus, setLandStatus] = useState('homestead_only');
+  const [govtAidStatus, setGovtAidStatus] = useState<GovtAidStatus>('never');
+  const [govtAidProgram, setGovtAidProgram] = useState('');
+  const [govtAidDetail, setGovtAidDetail] = useState('');
+  const [paraVillage, setParaVillage] = useState('');
+  const [holdingNo, setHoldingNo] = useState('');
+  const [notes, setNotes] = useState('');
+  const [declaration, setDeclaration] = useState(true);
+
+  const [housePhotoBase64, setHousePhotoBase64] = useState<string | null>(null);
+  const [photoMeta, setPhotoMeta] = useState<{ lat: number; lng: number; captured_at: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [lastResult, setLastResult] = useState<{ beneficiary?: Beneficiary; queued?: boolean; error?: string } | null>(
-    null
-  );
+  const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const lastSentPosRef = useRef<{ lat: number; lng: number } | null>(null);
-  const dwellAnchorRef = useRef<{ lat: number; lng: number; arrivedAt: number } | null>(null);
   const watchIdRef = useRef<number | null>(null);
-  const lastStepTsRef = useRef(0);
+  const lastPointRef = useRef<{ lat: number; lng: number } | null>(null);
+  const dwellAnchorRef = useRef<{ lat: number; lng: number; arrivedAt: number } | null>(null);
+  const shiftStartRef = useRef<number | null>(initialSession ? new Date(initialSession.started_at).getTime() : null);
+  const lastStepTimeRef = useRef<number>(0);
 
-  const refreshQueueCount = useCallback(() => {
-    setQueuedCount(getQueuedLocations().length + getQueuedSubmissions().length);
-  }, []);
+  const selectedArea = areas.find((a) => a.id === selectedAreaId) || areas[0];
+  const areaWardsCount = selectedArea?.wards || 9;
 
-  // Load areas AND auto-restore active session on page refresh (Bug fix!)
   useEffect(() => {
-    api.getAreas().then((r) => setAreas(r.areas)).catch(() => {});
-    refreshQueueCount();
+    api.getAreas().then((res) => setAreas(res.areas)).catch(() => {});
+    setQueueCount(getQueuedLocations().length + getQueuedSubmissions().length);
 
     if (!initialSession) {
       api
         .getSessions({ worker_id: user.id })
-        .then((r) => {
-          const active = r.sessions.find((s) => s.status === 'active');
-          if (active) {
-            setSession(active);
-            setSelectedAreaId(active.area_id);
-            setSelectedWard(active.ward_no);
-            setWalkedMeters(active.total_distance_m || 0);
-            setEntriesInShift(active.submissions_count || 0);
-            shiftStartRef.current = new Date(active.started_at).getTime();
+        .then((res) => {
+          const open = res.sessions.find((s) => s.status === 'active');
+          if (open) {
+            setSession(open);
+            setIsTracking(true);
+            setSelectedAreaId(open.area_id);
+            setSelectedWard(open.ward_no);
+            setWalkedMeters(open.total_distance_m || 0);
+            setEntriesInShift(open.submissions_count || 0);
+            shiftStartRef.current = new Date(open.started_at).getTime();
           }
         })
         .catch(() => {});
     }
-  }, [user.id, initialSession, refreshQueueCount]);
-
-  const currentArea = useMemo(
-    () => areas.find((a) => a.id === selectedAreaId) || null,
-    [areas, selectedAreaId]
-  );
-
-  const areaWards = useMemo(
-    () => Array.from({ length: currentArea?.wards || 9 }, (_, i) => i + 1),
-    [currentArea]
-  );
+  }, [user.id, initialSession]);
 
   useEffect(() => {
-    if (!session) return;
-    if (!shiftStartRef.current) shiftStartRef.current = Date.now();
-    const timer = window.setInterval(() => {
-      if (shiftStartRef.current) {
-        setShiftSeconds(Math.max(0, Math.floor((Date.now() - shiftStartRef.current) / 1000)));
-      }
-      if (dwellAnchorRef.current) {
-        setDwellSeconds(Math.max(0, Math.floor((Date.now() - dwellAnchorRef.current.arrivedAt) / 1000)));
-      }
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [session]);
-
-  useEffect(() => {
-    if (!session || gpsMode !== 'real' || typeof window === 'undefined' || !('DeviceMotionEvent' in window)) return;
-    const handler = (ev: DeviceMotionEvent) => {
+    if (!isTracking) return;
+    const onMotion = (ev: DeviceMotionEvent) => {
       const acc = ev.accelerationIncludingGravity;
       if (!acc || acc.x == null || acc.y == null || acc.z == null) return;
       setMotionChecked(true);
       const mag = Math.sqrt(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
       const now = Date.now();
-      if (Math.abs(mag - 9.81) > 2.2 && now - lastStepTsRef.current > 380) {
-        lastStepTsRef.current = now;
-        setStepsCount((s) => s + 1);
+      if (Math.abs(mag - 9.81) > 2.2 && now - lastStepTimeRef.current > 380) {
+        lastStepTimeRef.current = now;
+        setStepsSinceLast((s) => s + 1);
       }
     };
-    window.addEventListener('devicemotion', handler);
-    return () => window.removeEventListener('devicemotion', handler);
-  }, [session, gpsMode]);
-
-  const recordLocationPoint = useCallback(
-    async (lat: number, lng: number, accuracy: number, source: 'gps' | 'simulated', activeSes?: FieldSession | null) => {
-      const targetSes = activeSes ?? session;
-      setCurrentPos({ lat, lng, accuracy });
-
-      if (!dwellAnchorRef.current) {
-        dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() };
-      } else if (haversineMeters(dwellAnchorRef.current.lat, dwellAnchorRef.current.lng, lat, lng) > 25) {
-        dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() };
-        setDwellSeconds(0);
-      }
-
-      if (!targetSes) return;
-
-      let delta = 0;
-      if (lastSentPosRef.current) {
-        delta = haversineMeters(lastSentPosRef.current.lat, lastSentPosRef.current.lng, lat, lng);
-      }
-      lastSentPosRef.current = { lat, lng };
-      setWalkedMeters((w) => w + delta);
-
-      const pt: LocationPoint = {
-        session_id: targetSes.id,
-        worker_id: user.id,
-        lat,
-        lng,
-        accuracy,
-        speed: delta > 0 ? 1.2 : 0,
-        source,
-        recorded_at: new Date().toISOString()
-      };
-
-      if (simulateOffline || !navigator.onLine) {
-        enqueueLocation(pt);
-        refreshQueueCount();
-        return;
-      }
-
-      try {
-        await api.sendLocations([pt]);
-      } catch {
-        enqueueLocation(pt);
-        refreshQueueCount();
-      }
-    },
-    [session, user.id, simulateOffline, refreshQueueCount]
-  );
+    window.addEventListener('devicemotion', onMotion);
+    return () => window.removeEventListener('devicemotion', onMotion);
+  }, [isTracking]);
 
   useEffect(() => {
-    if (!session || gpsMode !== 'real') {
-      if (watchIdRef.current !== null && navigator.geolocation) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-        watchIdRef.current = null;
+    if (!isTracking) return;
+    const timer = window.setInterval(() => {
+      if (shiftStartRef.current) {
+        setShiftSeconds(Math.max(0, Math.floor((Date.now() - shiftStartRef.current) / 1000)));
       }
-      return;
-    }
-    if (!navigator.geolocation) {
-      setGpsError(t('ব্রাউজারে GPS সাপোর্ট নেই', 'GPS unavailable'));
-      return;
-    }
-    watchIdRef.current = navigator.geolocation.watchPosition(
-      (pos) => {
-        setGpsError('');
-        const { latitude, longitude, accuracy } = pos.coords;
-        const last = lastSentPosRef.current;
-        if (!last || haversineMeters(last.lat, last.lng, latitude, longitude) >= 6) {
-          recordLocationPoint(latitude, longitude, accuracy || 12, 'gps');
-        } else {
-          setCurrentPos({ lat: latitude, lng: longitude, accuracy: accuracy || 12 });
-        }
-      },
-      () => setGpsError(t('লোকেশন পারমিশন চালু করুন', 'Enable location permission')),
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
-    );
-    return () => {
-      if (watchIdRef.current !== null) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-        watchIdRef.current = null;
+      if (dwellAnchorRef.current) {
+        setDwellSeconds(Math.floor((Date.now() - dwellAnchorRef.current.arrivedAt) / 1000));
       }
-    };
-  }, [session, gpsMode, recordLocationPoint, lang]);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isTracking]);
 
-  const handleStartShift = async () => {
-    setFinishedSummary(null);
-    setGpsError('');
-
-    let startLat = currentPos?.lat ?? currentArea?.center_lat ?? user.area_center_lat ?? 24.5778;
-    let startLng = currentPos?.lng ?? currentArea?.center_lng ?? user.area_center_lng ?? 90.3948;
-    let acc = currentPos?.accuracy ?? 10;
-
-    if (gpsMode === 'real' && navigator.geolocation) {
-      try {
-        const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
-          navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 8000 })
-        );
-        startLat = pos.coords.latitude;
-        startLng = pos.coords.longitude;
-        acc = pos.coords.accuracy || 10;
-      } catch {
-        setGpsError(t('GPS পারমিশন পাওয়া যায়নি — লোকেশন চালু করুন', 'GPS permission not granted'));
-      }
-    }
-
-    const res = await api.startSession({
-      worker_id: user.id,
-      area_id: selectedAreaId,
-      ward_no: selectedWard,
-      lat: startLat,
-      lng: startLng,
-      accuracy: acc,
-      source: gpsMode === 'simulator' ? 'simulated' : 'gps'
-    });
-    setSession(res.session);
-    setCurrentPos({ lat: startLat, lng: startLng, accuracy: acc });
-    lastSentPosRef.current = { lat: startLat, lng: startLng };
-    dwellAnchorRef.current = { lat: startLat, lng: startLng, arrivedAt: Date.now() };
-    shiftStartRef.current = Date.now();
-    setWalkedMeters(0);
-    setShiftSeconds(0);
-    setDwellSeconds(0);
-    setStepsCount(0);
-    setEntriesInShift(0);
+  const formatDuration = (sec: number) => {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const p = (n: number) => String(n).padStart(2, '0');
+    return h > 0 ? `${p(h)}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
   };
 
-  const handleFinishShift = async () => {
-    if (!session) return;
-    await api.endSession(session.id);
-    setFinishedSummary({
-      distanceM: walkedMeters,
-      durationSec: shiftSeconds,
-      entries: entriesInShift
-    });
+  async function recordLocationPoint(
+    sesId: string,
+    lat: number,
+    lng: number,
+    accuracy: number,
+    source: 'gps' | 'simulated'
+  ) {
+    const prev = lastPointRef.current;
+    const delta = prev ? haversineMeters(prev.lat, prev.lng, lat, lng) : 0;
+    if (prev && delta < 4 && source === 'gps') return;
+
+    const pt: LocationPoint = {
+      session_id: sesId,
+      worker_id: user.id,
+      lat,
+      lng,
+      accuracy,
+      speed: delta > 0 ? 1.2 : 0,
+      source,
+      recorded_at: new Date().toISOString()
+    };
+
+    lastPointRef.current = { lat, lng };
+    setCurrentPos({ lat, lng, accuracy });
+    if (delta > 0) setWalkedMeters((m) => m + delta);
+
+    if (!dwellAnchorRef.current || haversineMeters(dwellAnchorRef.current.lat, dwellAnchorRef.current.lng, lat, lng) > 25) {
+      dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() };
+      setDwellSeconds(0);
+    }
+
+    try {
+      await api.sendLocations([pt]);
+    } catch {
+      enqueueLocation(pt);
+      setQueueCount(getQueuedLocations().length + getQueuedSubmissions().length);
+    }
+  }
+
+  async function startTracking() {
+    setGpsError(null);
+    setFinishSummary(null);
+    setToast(null);
+
+    let initLat = currentPos?.lat || selectedArea?.center_lat || 24.5778;
+    let initLng = currentPos?.lng || selectedArea?.center_lng || 90.3948;
+    let initAcc = 10;
+
+    if (!simMode && navigator.geolocation) {
+      try {
+        const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(resolve, reject, {
+            enableHighAccuracy: true,
+            timeout: 10000,
+            maximumAge: 2000
+          });
+        });
+        initLat = pos.coords.latitude;
+        initLng = pos.coords.longitude;
+        initAcc = Math.round(pos.coords.accuracy || 12);
+      } catch {
+        setGpsError(t('GPS পারমিশন না পাওয়ায় এলাকার কেন্দ্র থেকে শুরু হয়েছে।', 'Location permission unavailable; using area anchor.'));
+      }
+    }
+
+    try {
+      const res = await api.startSession({
+        area_id: selectedAreaId,
+        ward_no: selectedWard,
+        lat: initLat,
+        lng: initLng,
+        accuracy: initAcc,
+        source: simMode ? 'simulated' : 'gps'
+      });
+
+      setSession(res.session);
+      setIsTracking(true);
+      setWalkedMeters(0);
+      setShiftSeconds(0);
+      setStepsSinceLast(0);
+      setEntriesInShift(0);
+      shiftStartRef.current = Date.now();
+      lastPointRef.current = { lat: initLat, lng: initLng };
+      dwellAnchorRef.current = { lat: initLat, lng: initLng, arrivedAt: Date.now() };
+      setCurrentPos({ lat: initLat, lng: initLng, accuracy: initAcc });
+
+      if (!simMode && navigator.geolocation) {
+        if (watchIdRef.current !== null) navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = navigator.geolocation.watchPosition(
+          (p) => {
+            recordLocationPoint(res.session.id, p.coords.latitude, p.coords.longitude, Math.round(p.coords.accuracy || 12), 'gps');
+          },
+          () => {},
+          { enableHighAccuracy: true, maximumAge: 3000, timeout: 12000 }
+        );
+      }
+    } catch (err: any) {
+      setGpsError(err.message);
+    }
+  }
+
+  async function finishTracking() {
+    if (watchIdRef.current !== null) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    if (session) {
+      await api.endSession(session.id).catch(() => {});
+    }
+    setFinishSummary(
+      `${t('কাজ সম্পন্ন', 'Shift Completed')} · ${formatDist(walkedMeters)} · ${formatDuration(shiftSeconds)} · ${entriesInShift} ${t('এন্ট্রি', 'entries')}`
+    );
+    setIsTracking(false);
     setSession(null);
     shiftStartRef.current = null;
-  };
+  }
 
-  const simulateWalk40m = async () => {
-    if (!session) return;
-    setGpsMode('simulator');
-    let lat = currentPos?.lat ?? currentArea?.center_lat ?? 24.5778;
-    let lng = currentPos?.lng ?? currentArea?.center_lng ?? 90.3948;
+  async function simulateWalk40m() {
+    if (!session || !currentPos) return;
+    setSimMode(true);
+    let lat = currentPos.lat;
+    let lng = currentPos.lng;
     for (let i = 0; i < 3; i++) {
       lat += 0.00012;
       lng += 0.00011;
-      await recordLocationPoint(lat, lng, 8, 'simulated');
+      await recordLocationPoint(session.id, lat, lng, 8, 'simulated');
     }
     setMotionChecked(true);
-    setStepsCount((s) => s + 65);
-    dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() - 28_000 };
+    setStepsSinceLast((s) => s + 55);
+    dwellAnchorRef.current = { lat, lng, arrivedAt: Date.now() - 28000 };
     setDwellSeconds(28);
-    formStartTimeRef.current = Date.now() - 22_000;
-  };
+    setFormStartedAt(Date.now() - 22000);
+  }
 
-  const openCamera = async () => {
-    setCameraOpen(true);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-      }
-    } catch {
-      setCameraOpen(false);
-      takeDemoHousePhoto();
-    }
-  };
+  function handleHousePhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || !currentPos) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setHousePhotoBase64(String(reader.result));
+      setPhotoMeta({ lat: currentPos.lat, lng: currentPos.lng, captured_at: new Date().toISOString() });
+    };
+    reader.readAsDataURL(file);
+  }
 
-  const closeCamera = () => {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    setCameraOpen(false);
-  };
-
-  const captureFromCamera = () => {
-    if (!videoRef.current || !currentPos) return;
-    const img = captureWatermarkedFrame(videoRef.current, {
-      lat: currentPos.lat,
-      lng: currentPos.lng,
-      accuracy: currentPos.accuracy,
-      workerName: user.name,
-      areaLabel: `${areaName(currentArea, user.area_name_bn, user.area_name_en)} W-${selectedWard}`,
-      label: 'CAMERA'
-    });
-    setHousePhoto(img);
-    setPhotoMeta({ lat: currentPos.lat, lng: currentPos.lng, capturedAt: new Date().toISOString() });
-    closeCamera();
-  };
-
-  const takeDemoHousePhoto = () => {
-    if (!currentPos) return;
-    const img = generateDemoHouseProofPhoto(
-      {
-        lat: currentPos.lat,
-        lng: currentPos.lng,
-        accuracy: currentPos.accuracy,
-        workerName: user.name,
-        areaLabel: `${areaName(currentArea, user.area_name_bn, user.area_name_en)} W-${selectedWard}`,
-        label: 'GEO'
-      },
-      form.house_type,
-      form.para_village
-    );
-    setHousePhoto(img);
-    setPhotoMeta({ lat: currentPos.lat, lng: currentPos.lng, capturedAt: new Date().toISOString() });
-  };
-
-  const handleSyncOffline = async () => {
-    await flushOfflineQueues();
-    refreshQueueCount();
-  };
-
-  const handleSubmitBeneficiary = async (e: React.FormEvent) => {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!session) {
-      setLastResult({ error: t('তথ্য দেওয়ার আগে "শুরু করুন" বাটনে চাপুন।', 'Tap "Start" before submitting.') });
+    setToast(null);
+    if (!session || !currentPos) {
+      setToast({ ok: false, text: t('আগে "শুরু করুন" বাটনে চাপুন।', 'Tap Start before submitting.') });
       return;
     }
-    if (!currentPos) return;
-    setSubmitting(true);
-    setLastResult(null);
 
-    const formFillSeconds = formStartTimeRef.current
-      ? Math.max(1, Math.round((Date.now() - formStartTimeRef.current) / 1000))
-      : 20;
+    setSubmitting(true);
+    const fillSec = formStartedAt ? Math.max(1, Math.round((Date.now() - formStartedAt) / 1000)) : 20;
 
     const payload = {
       session_id: session.id,
-      worker_id: user.id,
       area_id: selectedAreaId,
       ward_no: selectedWard,
-      full_name: form.full_name,
-      father_or_husband: form.father_or_husband,
-      nid: form.nid,
-      phone: form.phone,
-      family_members: Number(form.family_members) || 4,
-      monthly_income: Number(form.monthly_income) || 0,
-      category: form.category,
-      house_type: form.house_type,
-      earner_status: form.earner_status,
-      land_status: form.land_status,
-      govt_aid_status: form.govt_aid_status,
-      govt_aid_program: form.govt_aid_program,
-      govt_aid_detail: form.govt_aid_detail,
-      para_village: form.para_village,
-      holding_no: form.holding_no,
-      notes: form.notes,
+      full_name: fullName.trim(),
+      father_or_husband: fatherOrHusband.trim(),
+      nid: nid.trim(),
+      phone: benPhone.trim(),
+      family_members: Number(familyMembers) || 4,
+      monthly_income: Number(monthlyIncome) || 0,
+      category,
+      house_type: houseType,
+      earner_status: earnerStatus,
+      land_status: landStatus,
+      govt_aid_status: govtAidStatus,
+      govt_aid_program: govtAidProgram.trim(),
+      govt_aid_detail: govtAidDetail.trim(),
+      para_village: paraVillage.trim(),
+      holding_no: holdingNo.trim(),
+      notes: notes.trim(),
       lat: currentPos.lat,
       lng: currentPos.lng,
       accuracy: currentPos.accuracy,
       dwell_seconds: dwellSeconds,
-      form_fill_seconds: formFillSeconds,
-      steps_since_last_entry: stepsCount,
+      form_fill_seconds: fillSec,
+      steps_since_last_entry: stepsSinceLast,
       motion_checked: motionChecked,
       photo_lat: photoMeta?.lat ?? null,
       photo_lng: photoMeta?.lng ?? null,
-      photo_captured_at: photoMeta?.capturedAt ?? null,
-      collector_declaration: form.collector_declaration,
-      device_info: `${navigator.platform || 'Web'} ${window.screen.width}x${window.screen.height}`,
-      source: gpsMode === 'simulator' ? 'simulated' : 'gps',
-      house_photo_base64: housePhoto
+      photo_captured_at: photoMeta?.captured_at ?? null,
+      collector_declaration: declaration,
+      device_info: navigator.userAgent.slice(0, 120),
+      source: simMode ? 'simulated' : 'gps',
+      house_photo_base64: housePhotoBase64
     };
-
-    if (simulateOffline || !navigator.onLine) {
-      enqueueSubmission(payload);
-      refreshQueueCount();
-      setEntriesInShift((c) => c + 1);
-      setLastResult({ queued: true });
-      setSubmitting(false);
-      return;
-    }
 
     try {
       const res = await api.createBeneficiary(payload);
-      setEntriesInShift((c) => c + 1);
-      setLastResult({ beneficiary: res.beneficiary });
-      setForm({
-        full_name: '',
-        father_or_husband: '',
-        nid: '',
-        phone: '',
-        family_members: '4',
-        monthly_income: '',
-        category: 'বিধবা',
-        house_type: 'জীর্ণ কাঁচা ঘর',
-        earner_status: 'none',
-        land_status: 'homestead_only',
-        govt_aid_status: 'never',
-        govt_aid_program: '',
-        govt_aid_detail: '',
-        para_village: form.para_village,
-        holding_no: '',
-        notes: '',
-        collector_declaration: true
+      setEntriesInShift((n) => n + 1);
+      setToast({
+        ok: true,
+        text: `${res.beneficiary.full_name} — ${t('সফলভাবে সংরক্ষিত হয়েছে', 'Saved successfully')} (P${res.beneficiary.priority_score})`
       });
-      setHousePhoto(null);
+      setFullName('');
+      setFatherOrHusband('');
+      setNid('');
+      setBenPhone('');
+      setHoldingNo('');
+      setGovtAidProgram('');
+      setGovtAidDetail('');
+      setNotes('');
+      setHousePhotoBase64(null);
       setPhotoMeta(null);
-      setStepsCount(0);
-      formStartTimeRef.current = null;
-    } catch (err: any) {
-      setLastResult({ error: err.message });
+      setStepsSinceLast(0);
+      setFormStartedAt(null);
+    } catch {
+      enqueueSubmission(payload);
+      setQueueCount(getQueuedLocations().length + getQueuedSubmissions().length);
+      setEntriesInShift((n) => n + 1);
+      setToast({ ok: true, text: t('অফলাইন কিউতে সংরক্ষিত হয়েছে।', 'Saved to offline queue.') });
     } finally {
       setSubmitting(false);
     }
-  };
+  }
 
   return (
-    <div className="max-w-lg mx-auto px-4 pt-2 pb-16 space-y-4">
-      {/* Offline Queue Banner */}
-      {queuedCount > 0 && (
-        <div className="soft-card p-3.5 flex items-center justify-between bg-[#FFF9DB] border border-[#FFD52E] text-xs">
-          <span className="font-bold text-[#1C1C2B]">
-            {t('অফলাইন কিউ', 'Offline Queue')}: {queuedCount}
-          </span>
-          <button onClick={handleSyncOffline} className="btn-ink-pill px-3.5 py-1.5 text-[11px] flex items-center gap-1">
+    <div className="mx-auto max-w-xl px-3.5 py-5 pb-14 space-y-4">
+      {queueCount > 0 && (
+        <div className="soft-card-sm flex items-center justify-between px-4 py-3 bg-[#FDF6DF]">
+          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#14161F]">
+            <WifiOff className="h-4 w-4 text-[#9A6F00]" />
+            {t('অফলাইন কিউ', 'Offline Queue')}: <span className="font-num">{queueCount}</span>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+      await flushOfflineQueues();
+      setQueueCount(getQueuedLocations().length + getQueuedSubmissions().length);
+            }}
+            className="btn-ink-pill px-3.5 py-1.5 text-[11.5px] inline-flex items-center gap-1.5"
+          >
             <RefreshCw className="h-3 w-3" /> {t('সিঙ্ক', 'Sync')}
           </button>
         </div>
       )}
 
-      {/* MAP-FREE Silent GPS & Distance Tracking Card (Reference Light Aesthetic!) */}
-      <div className="soft-card p-4 space-y-4">
+      {/* Calm Field Tracker Card (Strictly NO MAP for Workers) */}
+      <section className="soft-card p-5 space-y-4">
         <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className={`h-11 w-11 rounded-2xl flex items-center justify-center shrink-0 ${session ? 'bg-[#FFD52E] text-[#1C1C2B]' : 'bg-[#EEF0F5] text-[#8A8D9F]'}`}>
-              <Navigation className="h-5 w-5" />
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="ink-icon-tile h-10 w-10 shrink-0">
+              <Compass className={`h-4 w-4 ${isTracking ? 'text-[#E9B424]' : 'text-white'}`} />
             </div>
-            <div>
-              <div className="text-sm font-extrabold text-[#1C1C2B]">
-                {session ? t('লোকেশন ট্র্যাকিং চালু', 'Tracking Active') : t('ফিল্ড কাজ শুরু করুন', 'Start Field Shift')}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className={`h-2 w-2 rounded-full ${isTracking ? 'bg-[#1F7A54]' : 'bg-[#B0B3BE]'}`} />
+                <span className="text-[14px] font-bold text-[#14161F] truncate">
+                  {isTracking ? t('ফিল্ড ট্র্যাকিং চালু আছে', 'Field Tracking Active') : t('ফিল্ড জরিপ শুরু করুন', 'Start Field Shift')}
+                </span>
               </div>
-              <div className="text-[11px] text-[#8A8D9F] font-num">
-                {session && currentPos
-                  ? `${t('GPS সক্রিয়', 'GPS Active')} · ±${Math.round(currentPos.accuracy)}m`
-                  : t('শুরু করলে দূরত্ব ও অবস্থান রেকর্ড হবে', 'Tracks walked distance & GPS silently')}
-              </div>
+              <p className="text-[12px] text-[#6E7280] truncate">
+                {isTracking
+                  ? `${t('GPS সংযুক্ত', 'GPS Locked')} · ±${currentPos?.accuracy || 10}m`
+                  : t('শুরু করলে হাঁটার দূরত্ব ও লোকেশন রেকর্ড হবে', 'Records distance & GPS automatically until finish')}
+              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          {!isTracking ? (
             <button
-              onClick={() => {
-                const next = !simulateOffline;
-                setSimulateOffline(next);
-                if (!next) handleSyncOffline();
-              }}
-              className={`h-9 w-9 rounded-2xl flex items-center justify-center transition ${
-                simulateOffline ? 'bg-[#FFD52E] text-[#1C1C2B]' : 'bg-[#F4F6FA] text-[#1C1C2B]'
-              }`}
-              title={simulateOffline ? 'Offline' : 'Online'}
+              type="button"
+              onClick={startTracking}
+              className="btn-ink-pill px-4 py-2 text-[12.5px] inline-flex items-center gap-1.5 shrink-0"
             >
-              {simulateOffline ? <WifiOff className="h-4 w-4" /> : <Wifi className="h-4 w-4" />}
+              <Play className="h-3.5 w-3.5 fill-current" /> {t('শুরু করুন', 'Start')}
             </button>
+          ) : (
+            <button
+              type="button"
+              onClick={finishTracking}
+              className="btn-sun-pill px-4 py-2 text-[12.5px] inline-flex items-center gap-1.5 shrink-0"
+            >
+              <Square className="h-3 w-3 fill-current" /> {t('শেষ করুন', 'Finish')}
+            </button>
+          )}
+        </div>
 
-            {!session ? (
-              <button onClick={handleStartShift} className="btn-ink-pill px-4 py-2.5 text-xs flex items-center gap-1.5">
-                <Play className="h-3.5 w-3.5 text-[#FFD52E]" /> {t('শুরু', 'Start')}
-              </button>
-            ) : (
-              <button
-                onClick={handleFinishShift}
-                className="rounded-full bg-red-600 px-4 py-2.5 text-xs font-bold text-white shadow flex items-center gap-1.5 hover:bg-red-700 transition"
-              >
-                <Square className="h-3 w-3" /> {t('শেষ', 'Finish')}
-              </button>
-            )}
+        <div className="grid grid-cols-4 divide-x divide-[#14161F]/[0.06] rounded-2xl bg-[#F7F6F2] py-3">
+          <div className="text-center px-1">
+            <div className="text-[10.5px] text-[#6E7280]">{t('দূরত্ব', 'Distance')}</div>
+            <div className="font-num text-[14px] font-bold text-[#14161F] mt-0.5">{formatDist(walkedMeters)}</div>
+          </div>
+          <div className="text-center px-1">
+            <div className="text-[10.5px] text-[#6E7280]">{t('সময়', 'Time')}</div>
+            <div className="font-num text-[14px] font-bold text-[#14161F] mt-0.5">{formatDuration(shiftSeconds)}</div>
+          </div>
+          <div className="text-center px-1">
+            <div className="text-[10.5px] text-[#6E7280]">{t('পদক্ষেপ', 'Steps')}</div>
+            <div className="font-num text-[14px] font-bold text-[#14161F] mt-0.5">{stepsSinceLast}</div>
+          </div>
+          <div className="text-center px-1">
+            <div className="text-[10.5px] text-[#6E7280]">{t('এন্ট্রি', 'Entries')}</div>
+            <div className="font-num text-[14px] font-bold text-[#14161F] mt-0.5">{entriesInShift}</div>
           </div>
         </div>
 
-        {/* 4 Floating Soft Metric Tiles */}
-        <div className="grid grid-cols-4 gap-2 text-center">
-          <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
-            <div className="text-[10px] font-medium text-[#8A8D9F]">{t('দূরত্ব', 'Distance')}</div>
-            <div className="font-num text-xs font-extrabold text-[#1C1C2B] mt-0.5">{formatDist(walkedMeters)}</div>
-          </div>
-          <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
-            <div className="text-[10px] font-medium text-[#8A8D9F] flex items-center justify-center gap-0.5">
-              <Clock className="h-2.5 w-2.5" /> {t('সময়', 'Time')}
-            </div>
-            <div className="font-num text-xs font-extrabold text-[#1C1C2B] mt-0.5">{formatDuration(shiftSeconds)}</div>
-          </div>
-          <div className="rounded-2xl bg-[#F4F6FA] p-2.5">
-            <div className="text-[10px] font-medium text-[#8A8D9F] flex items-center justify-center gap-0.5">
-              <Footprints className="h-2.5 w-2.5" /> {t('পদক্ষেপ', 'Steps')}
-            </div>
-            <div className="font-num text-xs font-extrabold text-[#1C1C2B] mt-0.5">{stepsCount}</div>
-          </div>
-          <div className="rounded-2xl bg-[#FFFCE6] p-2.5">
-            <div className="text-[10px] font-medium text-[#8A8D9F]">{t('এন্ট্রি', 'Entries')}</div>
-            <div className="font-num text-xs font-extrabold text-[#1C1C2B] mt-0.5">{entriesInShift}</div>
-          </div>
-        </div>
-
-        {gpsError && <div className="text-[11px] font-medium text-red-600">{gpsError}</div>}
-
-        {session && (
-          <div className="flex items-center justify-between pt-1 text-[11px]">
-            <div className="flex rounded-full bg-[#EEF0F5] p-0.5">
+        {isTracking && (
+          <div className="flex items-center justify-between pt-0.5">
+            <div className="inline-flex rounded-full bg-[#F4F3EF] p-0.5 border border-[#14161F]/[0.06]">
               <button
                 type="button"
-                onClick={() => setGpsMode('real')}
-                className={`rounded-full px-3 py-1 font-bold ${gpsMode === 'real' ? 'bg-[#1C1C2B] text-white' : 'text-[#8A8D9F]'}`}
+                onClick={() => setSimMode(false)}
+                className={`rounded-full px-3 py-1 text-[11px] font-semibold transition ${
+                  !simMode ? 'bg-[#14161F] text-white' : 'text-[#6E7280]'
+                }`}
               >
                 GPS
               </button>
               <button
                 type="button"
-                onClick={() => setGpsMode('simulator')}
-                className={`rounded-full px-3 py-1 font-bold ${gpsMode === 'simulator' ? 'bg-[#FFD52E] text-[#1C1C2B]' : 'text-[#8A8D9F]'}`}
+                onClick={() => setSimMode(true)}
+                className={`rounded-full px-3 py-1 text-[11px] font-semibold transition ${
+                  simMode ? 'bg-[#14161F] text-white' : 'text-[#6E7280]'
+                }`}
               >
                 {t('টেস্ট', 'Test')}
               </button>
             </div>
-            {gpsMode === 'simulator' && (
+            {simMode && (
               <button
                 type="button"
                 onClick={simulateWalk40m}
-                className="btn-sun-pill px-3 py-1 text-[11px]"
+                className="btn-ghost-pill px-3 py-1 text-[11px] font-num"
               >
                 +40m {t('হাঁটুন', 'Walk')}
               </button>
             )}
           </div>
         )}
-      </div>
 
-      {/* Shift Finish Summary */}
-      {finishedSummary && (
-        <div className="soft-card p-4 bg-[#1C1C2B] text-white text-xs space-y-1">
-          <div className="font-bold text-[#FFD52E]">{t('ফিল্ড কাজ সম্পন্ন ✓', 'Shift Completed ✓')}</div>
-          <div className="font-num text-white/90">
-            {t('মোট দূরত্ব', 'Distance')}: {formatDist(finishedSummary.distanceM)} · {t('সময়', 'Time')}:{' '}
-            {formatDuration(finishedSummary.durationSec)} · {t('এন্ট্রি', 'Entries')}: {finishedSummary.entries}
-          </div>
+        {gpsError && <p className="text-[12px] text-[#B42318]">{gpsError}</p>}
+      </section>
+
+      {finishSummary && (
+        <div className="soft-card-sm px-4 py-3 bg-[#F0F9F4] border-[#1F7A54]/20 text-[12.5px] font-semibold text-[#1F7A54]">
+          {finishSummary}
         </div>
       )}
 
-      {lastResult && (
-        <div className="soft-card p-4 border-l-4 border-[#FFD52E] text-xs space-y-1">
-          {lastResult.error && <div className="font-bold text-red-600">{lastResult.error}</div>}
-          {lastResult.queued && <div className="font-bold text-[#1C1C2B]">{t('অফলাইন কিউতে সেভ হয়েছে।', 'Saved to offline queue.')}</div>}
-          {lastResult.beneficiary && (
-            <div className="flex items-center justify-between font-bold text-[#1C1C2B]">
-              <span>
-                {lastResult.beneficiary.full_name} — {t('সেভ হয়েছে ✓', 'Saved ✓')}
-              </span>
-              <span className="rounded-full bg-[#FFD52E] px-2.5 py-0.5 font-num text-[11px]">
-                P{lastResult.beneficiary.priority_score}
-              </span>
-            </div>
-          )}
+      {toast && (
+        <div
+          className={`soft-card-sm px-4 py-3 text-[12.5px] font-semibold ${
+            toast.ok ? 'bg-[#F0F9F4] text-[#1F7A54] border-[#1F7A54]/20' : 'bg-[#FDF2F2] text-[#B42318] border-[#C93B3B]/20'
+          }`}
+        >
+          {toast.text}
         </div>
       )}
 
-      {/* DATA ENTRY FORM WITH UNION / POURASHAVA + DYNAMIC WARD INSIDE! */}
+      {/* Data Entry Form with Union/Pourashava + Dynamic Ward */}
       <form
-        onSubmit={handleSubmitBeneficiary}
-        onFocus={() => {
-          if (!formStartTimeRef.current) formStartTimeRef.current = Date.now();
-        }}
-        className={`soft-card p-5 space-y-3.5 text-xs transition ${!session ? 'opacity-55' : ''}`}
+        onSubmit={handleSubmit}
+        className={`soft-card p-5 sm:p-6 space-y-4 transition ${!isTracking ? 'opacity-55 pointer-events-none' : ''}`}
       >
-        <div className="flex items-center justify-between">
-          <h3 className="text-base font-extrabold text-[#1C1C2B]">{t('তথ্য এন্ট্রি ফর্ম', 'Data Entry Form')}</h3>
-          <span className={`rounded-full px-3 py-1 text-[10px] font-bold ${session ? 'bg-[#FFD52E] text-[#1C1C2B]' : 'bg-[#EEF0F5] text-[#8A8D9F]'}`}>
-            {session ? t('সক্রিয়', 'READY') : t('আগে শুরু করুন', 'START FIRST')}
+        <div className="flex items-center justify-between pb-3 border-b border-[#14161F]/[0.06]">
+          <div className="flex items-center gap-2.5">
+            <div className="ink-icon-tile h-9 w-9">
+              <ClipboardList className="h-4 w-4 text-[#E9B424]" />
+            </div>
+            <div>
+              <h2 className="text-[15px] font-bold text-[#14161F]">{t('তথ্য এন্ট্রি ফর্ম', 'Beneficiary Entry')}</h2>
+              <p className="text-[11.5px] text-[#6E7280]">{t('উপকারভোগীর বাড়িতে দাঁড়িয়ে তথ্য পূরণ করুন', 'Fill on-site at household')}</p>
+            </div>
+          </div>
+          <span
+            className={`rounded-full px-2.5 py-1 text-[10.5px] font-semibold ${
+              isTracking ? 'bg-[#F0F9F4] text-[#1F7A54]' : 'bg-[#F4F3EF] text-[#6E7280]'
+            }`}
+          >
+            {isTracking ? t('সক্রিয়', 'Active') : t('অপেক্ষমাণ', 'Idle')}
           </span>
         </div>
 
-        {/* Union/Pourashava + Dynamic Ward INSIDE Form */}
-        <div className="rounded-2xl bg-[#F4F6FA] p-3 space-y-2">
-          <div className="text-[11px] font-bold text-[#1C1C2B]">{t('এলাকা ও ওয়ার্ড নির্বাচন *', 'Union / Pourashava & Ward *')}</div>
-          <div className="grid grid-cols-2 gap-2">
+        {/* Union/Pourashava + Dynamic Ward inside Form */}
+        <div>
+          <label className="block text-[12px] font-semibold text-[#14161F] mb-1.5">
+            {t('ইউনিয়ন / পৌরসভা ও ওয়ার্ড *', 'Union / Pourashava & Ward *')}
+          </label>
+          <div className="grid grid-cols-5 gap-2">
             <select
-              required
-              disabled={!session}
               value={selectedAreaId}
               onChange={(e) => {
                 setSelectedAreaId(e.target.value);
                 setSelectedWard(1);
               }}
-              className="rounded-xl bg-white px-3 py-2.5 text-xs font-medium text-[#1C1C2B] shadow-sm focus:outline-none"
+              className="soft-input col-span-3 px-3 py-2.5 text-[13px]"
             >
               {areas.map((a) => (
                 <option key={a.id} value={a.id}>
-                  {areaName(a)}
+                  {areaName(a)} ({a.wards})
                 </option>
               ))}
             </select>
             <select
-              required
-              disabled={!session}
-              value={selectedWard}
+              value={Math.min(selectedWard, areaWardsCount)}
               onChange={(e) => setSelectedWard(Number(e.target.value))}
-              className="rounded-xl bg-white px-3 py-2.5 text-xs font-medium text-[#1C1C2B] shadow-sm focus:outline-none"
+              className="soft-input col-span-2 px-3 py-2.5 text-[13px]"
             >
-              {areaWards.map((w) => (
+              {Array.from({ length: areaWardsCount }, (_, i) => i + 1).map((w) => (
                 <option key={w} value={w}>
                   {wardLabel(w)}
                 </option>
@@ -701,217 +556,176 @@ export function FieldApp({ user, initialSession }: FieldAppProps) {
           </div>
         </div>
 
-        <input
-          required
-          disabled={!session}
-          value={form.full_name}
-          onChange={(e) => setForm({ ...form, full_name: e.target.value })}
-          placeholder={t('পরিবার প্রধানের নাম *', 'Full Name *')}
-          className="soft-input w-full px-4 py-2.5 text-sm"
-        />
-        <input
-          required
-          disabled={!session}
-          value={form.father_or_husband}
-          onChange={(e) => setForm({ ...form, father_or_husband: e.target.value })}
-          placeholder={t('পিতা / স্বামীর নাম *', 'Father / Husband *')}
-          className="soft-input w-full px-4 py-2.5 text-sm"
-        />
-
-        <div className="grid grid-cols-2 gap-2.5">
+        <div className="space-y-2.5">
           <input
             required
-            disabled={!session}
-            value={form.para_village}
-            onChange={(e) => setForm({ ...form, para_village: e.target.value })}
-            placeholder={t('গ্রাম / পাড়া *', 'Village / Para *')}
-            className="soft-input px-3.5 py-2.5"
+            value={fullName}
+            onFocus={() => {
+              if (!formStartedAt) setFormStartedAt(Date.now());
+            }}
+            onChange={(e) => setFullName(e.target.value)}
+            placeholder={t('উপকারভোগীর পূর্ণ নাম *', 'Full Name *')}
+            className="soft-input w-full px-3.5 py-2.5 text-[13.5px]"
           />
           <input
-            disabled={!session}
-            value={form.holding_no}
-            onChange={(e) => setForm({ ...form, holding_no: e.target.value })}
-            placeholder={t('বাড়ি / হোল্ডিং', 'House / Holding')}
-            className="soft-input px-3.5 py-2.5"
+            required
+            value={fatherOrHusband}
+            onChange={(e) => setFatherOrHusband(e.target.value)}
+            placeholder={t('পিতা / স্বামীর নাম *', 'Father / Husband Name *')}
+            className="soft-input w-full px-3.5 py-2.5 text-[13.5px]"
           />
-          <input
-            disabled={!session}
-            value={form.phone}
-            onChange={(e) => setForm({ ...form, phone: e.target.value })}
-            placeholder={t('মোবাইল (ঐচ্ছিক)', 'Phone (Optional)')}
-            className="soft-input px-3.5 py-2.5 font-num"
-          />
-          <input
-            disabled={!session}
-            value={form.nid}
-            onChange={(e) => setForm({ ...form, nid: e.target.value })}
-            placeholder={t('NID (ঐচ্ছিক)', 'NID (Optional)')}
-            className="soft-input px-3.5 py-2.5 font-num"
-          />
+          <div className="grid grid-cols-2 gap-2.5">
+            <input
+              required
+              value={paraVillage}
+              onChange={(e) => setParaVillage(e.target.value)}
+              placeholder={t('গ্রাম / পাড়া *', 'Village / Para *')}
+              className="soft-input px-3.5 py-2.5 text-[13px]"
+            />
+            <input
+              value={holdingNo}
+              onChange={(e) => setHoldingNo(e.target.value)}
+              placeholder={t('বাড়ি / হোল্ডিং নং', 'Holding No')}
+              className="soft-input px-3.5 py-2.5 text-[13px]"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <input
+              value={benPhone}
+              onChange={(e) => setBenPhone(e.target.value)}
+              placeholder={t('মোবাইল (ঐচ্ছিক)', 'Phone (Optional)')}
+              className="soft-input px-3.5 py-2.5 text-[13px]"
+            />
+            <input
+              value={nid}
+              onChange={(e) => setNid(e.target.value)}
+              placeholder={t('NID (ঐচ্ছিক)', 'NID (Optional)')}
+              className="soft-input px-3.5 py-2.5 text-[13px]"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <select value={category} onChange={(e) => setCategory(e.target.value)} className="soft-input px-3 py-2.5 text-[13px]">
+              {CATEGORIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+            <select value={houseType} onChange={(e) => setHouseType(e.target.value)} className="soft-input px-3 py-2.5 text-[13px]">
+              {HOUSE_TYPES.map((h) => (
+                <option key={h} value={h}>
+                  {h}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <select value={earnerStatus} onChange={(e) => setEarnerStatus(e.target.value)} className="soft-input px-3 py-2.5 text-[13px]">
+              <option value="none">{t('উপার্জনক্ষম ব্যক্তি নেই', 'No Earner')}</option>
+              <option value="irregular">{t('অনিয়মিত উপার্জন', 'Irregular Earner')}</option>
+              <option value="day_laborer">{t('দিনমজুর', 'Day Laborer')}</option>
+              <option value="regular">{t('নিয়মিত আয়', 'Regular Income')}</option>
+            </select>
+            <select value={landStatus} onChange={(e) => setLandStatus(e.target.value)} className="soft-input px-3 py-2.5 text-[13px]">
+              <option value="landless">{t('সম্পূর্ণ ভূমিহীন', 'Landless')}</option>
+              <option value="homestead_only">{t('শুধু ভিটেমাটি', 'Homestead Only')}</option>
+              <option value="small_farm">{t('অল্প জমি আছে', 'Small Land')}</option>
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <input
+              type="number"
+              min={1}
+              max={25}
+              value={familyMembers}
+              onChange={(e) => setFamilyMembers(Number(e.target.value))}
+              placeholder={t('পরিবারের সদস্য', 'Family Members')}
+              className="soft-input px-3.5 py-2.5 text-[13px]"
+            />
+            <input
+              type="number"
+              min={0}
+              value={monthlyIncome || ''}
+              onChange={(e) => setMonthlyIncome(Number(e.target.value))}
+              placeholder={t('মাসিক আয় (টাকা)', 'Monthly Income')}
+              className="soft-input px-3.5 py-2.5 text-[13px]"
+            />
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
+        {/* Govt Aid Status */}
+        <div className="space-y-2 pt-1">
+          <label className="block text-[12px] font-semibold text-[#14161F]">
+            {t('সরকারি সহায়তার অবস্থা', 'Government Aid History')}
+          </label>
           <select
-            disabled={!session}
-            value={form.category}
-            onChange={(e) => setForm({ ...form, category: e.target.value })}
-            className="soft-input px-3 py-2.5"
+            value={govtAidStatus}
+            onChange={(e) => setGovtAidStatus(e.target.value as GovtAidStatus)}
+            className="soft-input w-full px-3 py-2.5 text-[13px]"
           >
-            {CATEGORIES.map(([bn, en]) => (
-              <option key={bn} value={bn}>
-                {lang === 'bn' ? bn : en}
-              </option>
-            ))}
+            <option value="never">{t('কখনো কোনো সরকারি সহায়তা পাননি', 'Never received government aid')}</option>
+            <option value="transferred">{t('আগে পেতেন — পরে অন্য নামে ট্রান্সফার/বাদ', 'Previously received — transferred / dropped')}</option>
+            <option value="stopped">{t('আগে পেতেন — বর্তমানে বন্ধ', 'Previously received — stopped')}</option>
+            <option value="receiving">{t('বর্তমানে সরকারি ভাতা/কার্ড পাচ্ছেন', 'Currently receiving aid')}</option>
           </select>
-          <select
-            disabled={!session}
-            value={form.house_type}
-            onChange={(e) => setForm({ ...form, house_type: e.target.value })}
-            className="soft-input px-3 py-2.5"
-          >
-            {HOUSE_TYPES.map(([bn, en]) => (
-              <option key={bn} value={bn}>
-                {lang === 'bn' ? bn : en}
-              </option>
-            ))}
-          </select>
-          <select
-            disabled={!session}
-            value={form.earner_status}
-            onChange={(e) => setForm({ ...form, earner_status: e.target.value })}
-            className="soft-input px-3 py-2.5"
-          >
-            <option value="none">{t('উপার্জনক্ষম: কেউ নেই', 'Earner: None')}</option>
-            <option value="day_laborer">{t('দিনমজুর', 'Day Laborer')}</option>
-            <option value="irregular">{t('অনিয়মিত', 'Irregular')}</option>
-            <option value="regular">{t('নিয়মিত আয়', 'Regular')}</option>
-          </select>
-          <select
-            disabled={!session}
-            value={form.land_status}
-            onChange={(e) => setForm({ ...form, land_status: e.target.value })}
-            className="soft-input px-3 py-2.5"
-          >
-            <option value="landless">{t('ভূমিহীন', 'Landless')}</option>
-            <option value="homestead_only">{t('শুধু ভিটে', 'Homestead Only')}</option>
-            <option value="has_land">{t('জমি আছে', 'Has Land')}</option>
-          </select>
-        </div>
-
-        {/* Government Aid Status */}
-        <div className="rounded-2xl bg-[#F4F6FA] p-3 space-y-2">
-          <div className="text-[11px] font-bold text-[#1C1C2B]">{t('সরকারি সহায়তা ইতিহাস', 'Government Aid History')}</div>
-          <select
-            disabled={!session}
-            value={form.govt_aid_status}
-            onChange={(e) => setForm({ ...form, govt_aid_status: e.target.value as GovtAidStatus })}
-            className="w-full rounded-xl bg-white px-3 py-2.5 text-[#1C1C2B] focus:outline-none"
-          >
-            <option value="never">{t('কখনো পাননি', 'Never received')}</option>
-            <option value="transferred">{t('আগে পেতেন · অন্যের নামে ট্রান্সফার/বাদ', 'Previously received · Transferred/Dropped')}</option>
-            <option value="stopped">{t('আগে পেতেন · এখন বন্ধ', 'Previously received · Stopped')}</option>
-            <option value="receiving">{t('বর্তমানে পাচ্ছেন', 'Currently receiving')}</option>
-            <option value="unknown">{t('নিশ্চিত নন', 'Unknown')}</option>
-          </select>
-
-          {form.govt_aid_status !== 'never' && form.govt_aid_status !== 'unknown' && (
-            <div className="space-y-2">
-              <select
-                disabled={!session}
-                value={form.govt_aid_program}
-                onChange={(e) => setForm({ ...form, govt_aid_program: e.target.value })}
-                className="w-full rounded-xl bg-white px-3 py-2 text-[#1C1C2B] focus:outline-none"
-              >
-                <option value="">{t('ভাতা / কার্ড', 'Program / Card')}</option>
-                {GOVT_AID_PROGRAMS.map(([bn, en]) => (
-                  <option key={bn} value={bn}>
-                    {lang === 'bn' ? bn : en}
-                  </option>
-                ))}
-              </select>
+          {govtAidStatus !== 'never' && (
+            <div className="grid grid-cols-2 gap-2">
               <input
-                disabled={!session}
-                value={form.govt_aid_detail}
-                onChange={(e) => setForm({ ...form, govt_aid_detail: e.target.value })}
-                placeholder={t('সংক্ষিপ্ত বিবরণ', 'Short details')}
-                className="w-full rounded-xl bg-white px-3 py-2 text-[#1C1C2B] focus:outline-none"
+                value={govtAidProgram}
+                onChange={(e) => setGovtAidProgram(e.target.value)}
+                placeholder={t('ভাতা/কার্ডের নাম', 'Program name')}
+                className="soft-input px-3 py-2 text-[12.5px]"
+              />
+              <input
+                value={govtAidDetail}
+                onChange={(e) => setGovtAidDetail(e.target.value)}
+                placeholder={t('সংক্ষিপ্ত বিবরণ', 'Details')}
+                className="soft-input px-3 py-2 text-[12.5px]"
               />
             </div>
           )}
         </div>
 
-        {/* Live Photo */}
-        <div className="space-y-2">
-          {cameraOpen && (
-            <div className="space-y-2">
-              <video ref={videoRef} playsInline muted className="w-full rounded-2xl border-2 border-[#1C1C2B]" />
-              <div className="grid grid-cols-2 gap-2">
-                <button type="button" onClick={captureFromCamera} className="btn-ink-pill py-2.5">
-                  {t('ছবি তুলুন', 'Capture')}
-                </button>
-                <button type="button" onClick={closeCamera} className="rounded-full bg-[#EEF0F5] py-2.5 font-bold text-[#1C1C2B]">
-                  {t('বাতিল', 'Cancel')}
-                </button>
-              </div>
-            </div>
-          )}
+        <textarea
+          rows={2}
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+          placeholder={t('অতিরিক্ত মন্তব্য (ঐচ্ছিক)', 'Additional notes (optional)')}
+          className="soft-input w-full px-3.5 py-2.5 text-[13px]"
+        />
 
-          {housePhoto ? (
-            <div className="space-y-1.5">
-              <img src={housePhoto} alt={t('বাড়ির ছবি', 'House')} className="w-full rounded-2xl shadow-card" />
-              <button
-                type="button"
-                onClick={() => {
-                  setHousePhoto(null);
-                  setPhotoMeta(null);
-                }}
-                className="text-xs font-bold text-red-600"
-              >
-                {t('আবার তুলুন', 'Retake Photo')}
-              </button>
-            </div>
+        <label className="btn-ghost-pill flex items-center justify-center gap-2 py-2.5 px-4 text-[12.5px] cursor-pointer">
+          {housePhotoBase64 ? (
+            <>
+              <CheckCircle2 className="h-4 w-4 text-[#1F7A54]" />
+              {t('বাড়ির লাইভ ছবি যুক্ত হয়েছে', 'Live House Photo Attached')}
+            </>
           ) : (
-            !cameraOpen && (
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  disabled={!session}
-                  onClick={openCamera}
-                  className="rounded-2xl bg-[#1C1C2B] py-2.5 text-white font-semibold flex items-center justify-center gap-1.5 disabled:opacity-45"
-                >
-                  <Camera className="h-4 w-4 text-[#FFD52E]" /> {t('লাইভ ক্যামেরা', 'Live Camera')}
-                </button>
-                <button
-                  type="button"
-                  disabled={!session}
-                  onClick={takeDemoHousePhoto}
-                  className="rounded-2xl bg-[#F4F6FA] py-2.5 font-bold text-[#1C1C2B] hover:bg-[#FFD52E] transition disabled:opacity-45"
-                >
-                  {t('ডেমো ছবি', 'Demo Photo')}
-                </button>
-              </div>
-            )
+            <>
+              <Camera className="h-4 w-4 text-[#14161F]" />
+              {t('লাইভ ক্যামেরা ছবি তুলুন', 'Capture Live House Photo')}
+            </>
           )}
-        </div>
+          <input type="file" accept="image/*" capture="environment" onChange={handleHousePhoto} className="hidden" />
+        </label>
 
-        <label className="flex items-center gap-2 text-xs text-[#6B6E80] pt-1 cursor-pointer">
+        <label className="flex items-start gap-2.5 text-[12px] text-[#4A4D5A] cursor-pointer">
           <input
             type="checkbox"
-            disabled={!session}
-            checked={form.collector_declaration}
-            onChange={(e) => setForm({ ...form, collector_declaration: e.target.checked })}
-            className="h-4 w-4 accent-[#1C1C2B] rounded"
+            checked={declaration}
+            onChange={(e) => setDeclaration(e.target.checked)}
+            className="mt-0.5 accent-[#14161F]"
           />
-          <span>{t('আমি সরেজমিনে উপস্থিত হয়ে নিরপেক্ষ তথ্য সংগ্রহ করেছি', 'Visited on-site & collected impartially')}</span>
+          <span>{t('আমি সরেজমিনে বাড়িতে উপস্থিত হয়ে নিরপেক্ষভাবে তথ্য সংগ্রহ করেছি।', 'I visited the household in person and verified impartially.')}</span>
         </label>
 
         <button
           type="submit"
-          disabled={submitting || !session || !currentPos}
-          className="w-full btn-ink-pill py-3.5 text-sm flex items-center justify-center gap-2"
+          disabled={submitting}
+          className="btn-ink-pill w-full py-3 text-[13.5px] flex items-center justify-center gap-2"
         >
-          {submitting ? t('সেভ হচ্ছে...', 'Saving...') : t('তথ্য সাবমিট করুন', 'Submit Entry')}{' '}
-          <ArrowRight className="h-4 w-4 text-[#FFD52E]" />
+          {submitting ? t('সংরক্ষণ হচ্ছে...', 'Saving...') : t('তথ্য সাবমিট করুন', 'Submit Record')}
+          <ArrowRight className="h-4 w-4" />
         </button>
       </form>
     </div>

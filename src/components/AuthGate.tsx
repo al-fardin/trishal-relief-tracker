@@ -1,351 +1,483 @@
-import { ArrowRight, MapPin, ShieldCheck, UserCheck } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
-import { api } from '../lib/api';
-import { useLang } from '../lib/i18n';
-import type { Area, FieldSession, Worker } from '../types';
+import React, { useState } from 'react';
+import { ArrowRight, Eye, EyeOff, KeyRound, Lock, Mail, MapPin, ShieldCheck, User } from 'lucide-react';
+import { api, setAuthToken } from '../lib/api';
+import { useI18n } from '../lib/i18n';
+import type { AuthUser, FieldSession } from '../types';
 
-interface AuthGateProps {
-  onAuthenticated: (user: Worker, activeSession: FieldSession | null, token: string) => void;
+interface Props {
+  onAuthenticated: (user: AuthUser, activeSession: FieldSession | null) => void;
 }
 
-export function AuthGate({ onAuthenticated }: AuthGateProps) {
-  const { t, areaName, wardLabel } = useLang();
-  const [tab, setTab] = useState<'login' | 'register'>('login');
-  const [areas, setAreas] = useState<Area[]>([]);
+type Mode = 'login' | 'register' | 'forgot';
 
-  const [phone, setPhone] = useState('');
-  const [pin, setPin] = useState('');
+export function AuthGate({ onAuthenticated }: Props) {
+  const { t } = useI18n();
+  const [mode, setMode] = useState<Mode>('login');
 
-  const [regRole, setRegRole] = useState<'worker' | 'admin'>('worker');
+  // Sign In state
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPass, setShowPass] = useState(false);
+
+  // Create Account state
   const [regName, setRegName] = useState('');
-  const [regPhone, setRegPhone] = useState('');
-  const [regPin, setRegPin] = useState('');
-  const [regAreaId, setRegAreaId] = useState('trishal-pourashava');
-  const [regWard, setRegWard] = useState(1);
-  const [regInviteCode, setRegInviteCode] = useState('');
-  const [regReason, setRegReason] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirm, setRegConfirm] = useState('');
+  const [regRecovery, setRegRecovery] = useState('');
+
+  // Forgot / Reset Password state
+  const [forgotStep, setForgotStep] = useState<1 | 2>(1);
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [resetMethod, setResetMethod] = useState<'code' | 'recovery'>('code');
+  const [resetCode, setResetCode] = useState('');
+  const [resetRecovery, setResetRecovery] = useState('');
+  const [newPassword, setNewPassword] = useState('');
 
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [pendingNotice, setPendingNotice] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    api.getAreas().then((r) => setAreas(r.areas)).catch(() => {});
-  }, []);
+  const switchMode = (next: Mode) => {
+    setMode(next);
+    setError(null);
+    setNotice(null);
+    if (next === 'forgot') setForgotStep(1);
+  };
 
-  const selectedArea = useMemo(() => areas.find((a) => a.id === regAreaId) || null, [areas, regAreaId]);
-  const wardsList = useMemo(
-    () => Array.from({ length: selectedArea?.wards || 9 }, (_, i) => i + 1),
-    [selectedArea]
-  );
-
-  const handleLogin = async (e?: React.FormEvent, overridePhone?: string, overridePin?: string) => {
-    e?.preventDefault();
-    setError('');
-    setPendingNotice('');
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
     setBusy(true);
     try {
-      const res = await api.login(overridePhone ?? phone, overridePin ?? pin);
-      onAuthenticated(res.user, res.activeSession, res.token);
+      const res = await api.login(email.trim(), password);
+      setAuthToken(res.token);
+      onAuthenticated(res.user, res.activeSession);
     } catch (err: any) {
       setError(err.message);
     } finally {
       setBusy(false);
     }
-  };
+  }
 
-  const handleRegister = async (e: React.FormEvent) => {
+  async function handleRegister(e: React.FormEvent) {
     e.preventDefault();
-    setError('');
-    setPendingNotice('');
+    setError(null);
+    setNotice(null);
+    if (regPassword !== regConfirm) {
+      setError(t('পাসওয়ার্ড দুটি মেলেনি।', 'Passwords do not match.'));
+      return;
+    }
     setBusy(true);
     try {
       const res = await api.register({
-        name: regName,
-        phone: regPhone,
-        pin: regPin,
-        role: regRole,
-        assigned_area_id: regAreaId,
-        assigned_ward_no: regWard,
-        invite_code: regRole === 'admin' ? regInviteCode : undefined,
-        request_note: regRole === 'admin' ? regReason : undefined
+        name: regName.trim(),
+        email: regEmail.trim(),
+        password: regPassword,
+        recovery_answer: regRecovery.trim()
       });
-      if (res.status === 'pending') {
-        setPendingNotice(
-          t(
-            res.message_bn || 'অ্যাডমিন অনুমোদনের অনুরোধ পাঠানো হয়েছে।',
-            res.message_en || 'Admin permission request sent.'
-          )
-        );
-        setRegName('');
-        setRegPhone('');
-        setRegPin('');
-        setRegReason('');
-        setRegInviteCode('');
-      } else if (res.user && res.token) {
-        onAuthenticated(res.user, res.activeSession || null, res.token);
-      }
+      setAuthToken(res.token);
+      onAuthenticated(res.user, res.activeSession);
     } catch (err: any) {
       setError(err.message);
     } finally {
       setBusy(false);
     }
-  };
+  }
+
+  async function handleForgotRequest(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await api.forgotPassword(forgotEmail.trim());
+      setNotice(t(res.message_bn, res.message_en));
+      if (res.has_recovery && !res.email_sent) setResetMethod('recovery');
+      else setResetMethod('code');
+      setForgotStep(2);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResetSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await api.resetPassword({
+        email: forgotEmail.trim(),
+        code: resetMethod === 'code' ? resetCode.trim() : undefined,
+        recovery_answer: resetMethod === 'recovery' ? resetRecovery.trim() : undefined,
+        new_password: newPassword
+      });
+      setEmail(forgotEmail.trim());
+      setPassword('');
+      setResetCode('');
+      setResetRecovery('');
+      setNewPassword('');
+      setMode('login');
+      setNotice(t(res.message_bn, res.message_en));
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
-    <div className="max-w-md mx-auto px-4 pt-6 pb-16">
-      <div className="soft-card p-6 sm:p-7 space-y-6">
-        {/* Clean Editorial Light Hero Header (matching reference left screen) */}
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="text-2xl font-extrabold text-[#1C1C2B] leading-tight">
-              {tab === 'login' ? t('স্বাগতম', 'Welcome Back') : t('নতুন অ্যাকাউন্ট', 'Create Account')}
-            </h2>
-            <p className="text-xs text-[#8A8D9F] mt-1">
-              {t('ত্রিশাল উপজেলা ফিল্ড জরিপ ও যাচাই সিস্টেম', 'Trishal Upazila Field Survey & Verification')}
-            </p>
+    <div className="min-h-[calc(100vh-76px)] flex items-center justify-center px-4 py-10">
+      <div className="w-full max-w-[400px]">
+        {/* Editorial Minimalist Header */}
+        <div className="mb-7 text-center">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#14161F] text-[#E9B424] shadow-sm">
+            <MapPin className="h-5 w-5" strokeWidth={2} />
           </div>
-          <div className="relative flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FFD52E] text-[#1C1C2B] shrink-0">
-            <MapPin className="h-6 w-6" />
-          </div>
+          <h1 className="text-[24px] font-bold tracking-tight text-[#14161F] leading-snug">
+            {t('ত্রিশাল সহায়তা জরিপ', 'Trishal Field Survey')}
+          </h1>
+          <p className="mt-1 text-[13px] text-[#6E7280]">
+            {mode === 'login'
+              ? t('আপনার অনুমোদিত ইমেইল ও পাসওয়ার্ড দিয়ে প্রবেশ করুন', 'Sign in with your authorized email & password')
+              : mode === 'register'
+              ? t('নতুন অ্যাকাউন্ট তৈরি করুন', 'Create your personal account')
+              : t('পাসওয়ার্ড পুনরুদ্ধার করুন', 'Recover access to your account')}
+          </p>
         </div>
 
-        {/* Soft Pill Tabs */}
-        <div className="grid grid-cols-2 rounded-full bg-[#EEF0F5] p-1">
-          <button
-            type="button"
-            onClick={() => {
-              setTab('login');
-              setError('');
-              setPendingNotice('');
-            }}
-            className={`rounded-full py-2.5 text-xs font-bold transition ${
-              tab === 'login' ? 'bg-[#1C1C2B] text-white shadow' : 'text-[#8A8D9F] hover:text-[#1C1C2B]'
-            }`}
-          >
-            {t('লগইন', 'Login')}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTab('register');
-              setError('');
-              setPendingNotice('');
-            }}
-            className={`rounded-full py-2.5 text-xs font-bold transition ${
-              tab === 'register' ? 'bg-[#1C1C2B] text-white shadow' : 'text-[#8A8D9F] hover:text-[#1C1C2B]'
-            }`}
-          >
-            {t('অ্যাকাউন্ট তৈরি', 'Register')}
-          </button>
-        </div>
+        {/* Clean Elevated Paper Card */}
+        <div className="soft-card p-6 sm:p-7">
+          {mode !== 'forgot' && (
+            <div className="grid grid-cols-2 rounded-full bg-[#F4F3EF] p-1 mb-6 border border-[#14161F]/[0.05]">
+              <button
+                type="button"
+                onClick={() => switchMode('login')}
+                className={`rounded-full py-2 text-[13px] font-semibold transition ${
+                  mode === 'login' ? 'bg-[#14161F] text-white shadow-sm' : 'text-[#6E7280] hover:text-[#14161F]'
+                }`}
+              >
+                {t('লগইন', 'Sign In')}
+              </button>
+              <button
+                type="button"
+                onClick={() => switchMode('register')}
+                className={`rounded-full py-2 text-[13px] font-semibold transition ${
+                  mode === 'register' ? 'bg-[#14161F] text-white shadow-sm' : 'text-[#6E7280] hover:text-[#14161F]'
+                }`}
+              >
+                {t('অ্যাকাউন্ট তৈরি', 'Create Account')}
+              </button>
+            </div>
+          )}
 
-        {error && (
-          <div className="rounded-2xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-medium text-red-700">
-            {error}
-          </div>
-        )}
-        {pendingNotice && (
-          <div className="rounded-2xl bg-[#FFF9DB] border border-[#FFD52E] px-3.5 py-3 text-xs font-medium text-[#1C1C2B] leading-relaxed">
-            {pendingNotice}
-          </div>
-        )}
+          {error && (
+            <div className="mb-4 rounded-2xl bg-[#FDF2F2] border border-[#C93B3B]/20 px-3.5 py-2.5 text-[12.5px] font-medium text-[#B42318]">
+              {error}
+            </div>
+          )}
 
-        {/* LOGIN */}
-        {tab === 'login' && (
-          <form onSubmit={handleLogin} className="space-y-3.5 text-xs">
-            <input
-              required
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder={t('মোবাইল নম্বর', 'Phone Number')}
-              className="soft-input w-full px-4 py-3 text-sm font-num"
-            />
-            <input
-              required
-              type="password"
-              value={pin}
-              onChange={(e) => setPin(e.target.value)}
-              placeholder={t('পিন নম্বর', 'PIN')}
-              className="soft-input w-full px-4 py-3 text-sm font-num"
-            />
+          {notice && (
+            <div className="mb-4 rounded-2xl bg-[#F0F9F4] border border-[#1F7A54]/20 px-3.5 py-2.5 text-[12.5px] font-medium text-[#1F7A54]">
+              {notice}
+            </div>
+          )}
 
-            <button
-              type="submit"
-              disabled={busy}
-              className="w-full btn-ink-pill py-3.5 text-sm flex items-center justify-center gap-2"
-            >
-              {busy ? t('যাচাই হচ্ছে...', 'Signing in...') : t('লগইন করুন', 'Sign In')}{' '}
-              <ArrowRight className="h-4 w-4 text-[#FFD52E]" />
-            </button>
+          {/* SIGN IN FORM */}
+          {mode === 'login' && (
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1.5">
+                  {t('ইমেইল ঠিকানা', 'Email Address')}
+                </label>
+                <div className="relative">
+                  <Mail className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#8E92A0]" />
+                  <input
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@example.com"
+                    className="soft-input w-full pl-10 pr-3.5 py-2.5 text-[13.5px]"
+                  />
+                </div>
+              </div>
 
-            <div className="pt-2 space-y-2">
-              <div className="text-[11px] font-semibold text-[#8A8D9F]">{t('দ্রুত ডেমো প্রবেশ', 'Quick Demo Access')}</div>
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-[12px] font-medium text-[#4A4D5A]">{t('পাসওয়ার্ড', 'Password')}</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForgotEmail(email);
+                      switchMode('forgot');
+                    }}
+                    className="text-[11.5px] font-medium text-[#6E7280] hover:text-[#14161F] transition"
+                  >
+                    {t('পাসওয়ার্ড ভুলে গেছেন?', 'Forgot password?')}
+                  </button>
+                </div>
+                <div className="relative">
+                  <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#8E92A0]" />
+                  <input
+                    type={showPass ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="soft-input w-full pl-10 pr-10 py-2.5 text-[13.5px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPass((v) => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#8E92A0] hover:text-[#14161F]"
+                    aria-label="Toggle password"
+                  >
+                    {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="btn-ink-pill w-full py-3 mt-1 text-[13.5px] flex items-center justify-center gap-2"
+              >
+                {busy ? t('যাচাই হচ্ছে...', 'Signing in...') : t('প্রবেশ করুন', 'Continue')}
+                <ArrowRight className="h-4 w-4" />
+              </button>
+            </form>
+          )}
+
+          {/* CREATE ACCOUNT FORM */}
+          {mode === 'register' && (
+            <form onSubmit={handleRegister} className="space-y-3.5">
+              <div>
+                <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1">
+                  {t('পূর্ণ নাম', 'Full Name')}
+                </label>
+                <div className="relative">
+                  <User className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#8E92A0]" />
+                  <input
+                    type="text"
+                    required
+                    value={regName}
+                    onChange={(e) => setRegName(e.target.value)}
+                    placeholder={t('আপনার নাম লিখুন', 'Your full name')}
+                    className="soft-input w-full pl-10 pr-3.5 py-2.5 text-[13.5px]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1">
+                  {t('ইমেইল ঠিকানা', 'Email Address')}
+                </label>
+                <div className="relative">
+                  <Mail className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#8E92A0]" />
+                  <input
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={regEmail}
+                    onChange={(e) => setRegEmail(e.target.value)}
+                    placeholder="name@example.com"
+                    className="soft-input w-full pl-10 pr-3.5 py-2.5 text-[13.5px]"
+                  />
+                </div>
+              </div>
+
               <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => handleLogin(undefined, '01700000000', '1234')}
-                  className="flex items-center gap-2.5 rounded-2xl bg-[#F4F6FA] p-3 text-left hover:bg-[#1C1C2B] hover:text-white group transition"
-                >
-                  <div className="ink-icon-tile h-9 w-9 shrink-0 group-hover:bg-[#FFD52E] group-hover:text-[#1C1C2B]">
-                    <ShieldCheck className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-bold">{t('অ্যাডমিন', 'Admin')}</div>
-                    <div className="font-num text-[10px] text-[#8A8D9F] group-hover:text-white/70">01700000000</div>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleLogin(undefined, '01711000001', '1234')}
-                  className="flex items-center gap-2.5 rounded-2xl bg-[#F4F6FA] p-3 text-left hover:bg-[#1C1C2B] hover:text-white group transition"
-                >
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#FFD52E] text-[#1C1C2B]">
-                    <UserCheck className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-bold">{t('সাধারণ কর্মী', 'Worker')}</div>
-                    <div className="font-num text-[10px] text-[#8A8D9F] group-hover:text-white/70">01711000001</div>
-                  </div>
-                </button>
-              </div>
-            </div>
-          </form>
-        )}
-
-        {/* REGISTER */}
-        {tab === 'register' && (
-          <form onSubmit={handleRegister} className="space-y-3 text-xs">
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => setRegRole('worker')}
-                className={`rounded-2xl p-3 text-left transition border-2 ${
-                  regRole === 'worker'
-                    ? 'border-[#1C1C2B] bg-[#FFFCE6]'
-                    : 'border-transparent bg-[#F4F6FA] text-[#8A8D9F]'
-                }`}
-              >
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#FFD52E] text-[#1C1C2B] mb-1.5">
-                  <UserCheck className="h-4 w-4" />
+                <div>
+                  <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1">
+                    {t('পাসওয়ার্ড (৬+)', 'Password (6+)')}
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={regPassword}
+                    onChange={(e) => setRegPassword(e.target.value)}
+                    placeholder="••••••"
+                    className="soft-input w-full px-3.5 py-2.5 text-[13px]"
+                  />
                 </div>
-                <div className="font-bold text-[#1C1C2B]">{t('সাধারণ কর্মী', 'Normal User')}</div>
-                <div className="text-[10px] text-[#8A8D9F]">{t('সরাসরি ডাটা এন্ট্রি', 'Instant entry')}</div>
-              </button>
+                <div>
+                  <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1">
+                    {t('পুনরায় পাসওয়ার্ড', 'Confirm')}
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={regConfirm}
+                    onChange={(e) => setRegConfirm(e.target.value)}
+                    placeholder="••••••"
+                    className="soft-input w-full px-3.5 py-2.5 text-[13px]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1">
+                  {t('গোপন রিকভারি শব্দ (পাসওয়ার্ড ভুলে গেলে)', 'Recovery Word (for password reset)')}
+                </label>
+                <div className="relative">
+                  <KeyRound className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#8E92A0]" />
+                  <input
+                    type="text"
+                    value={regRecovery}
+                    onChange={(e) => setRegRecovery(e.target.value)}
+                    placeholder={t('যেমন: প্রিয় গ্রাম বা ৪ ডিজিট কোড', 'e.g. hometown or secret code')}
+                    className="soft-input w-full pl-10 pr-3.5 py-2.5 text-[13px]"
+                  />
+                </div>
+              </div>
 
               <button
-                type="button"
-                onClick={() => setRegRole('admin')}
-                className={`rounded-2xl p-3 text-left transition border-2 ${
-                  regRole === 'admin'
-                    ? 'border-[#1C1C2B] bg-[#1C1C2B] text-white'
-                    : 'border-transparent bg-[#F4F6FA] text-[#8A8D9F]'
-                }`}
+                type="submit"
+                disabled={busy}
+                className="btn-ink-pill w-full py-3 mt-1 text-[13.5px] flex items-center justify-center gap-2"
               >
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/15 text-[#FFD52E] mb-1.5">
-                  <ShieldCheck className="h-4 w-4" />
-                </div>
-                <div className={`font-bold ${regRole === 'admin' ? 'text-white' : 'text-[#1C1C2B]'}`}>
-                  {t('অ্যাডমিন', 'Admin')}
-                </div>
-                <div className={`text-[10px] ${regRole === 'admin' ? 'text-white/70' : 'text-[#8A8D9F]'}`}>
-                  {t('অনুমোদন সাপেক্ষে', 'Approval req.')}
-                </div>
+                {busy ? t('অ্যাকাউন্ট তৈরি হচ্ছে...', 'Creating account...') : t('অ্যাকাউন্ট তৈরি করুন', 'Create Account')}
+                <ArrowRight className="h-4 w-4" />
               </button>
-            </div>
 
-            <input
-              required
-              value={regName}
-              onChange={(e) => setRegName(e.target.value)}
-              placeholder={t('পূর্ণ নাম *', 'Full Name *')}
-              className="soft-input w-full px-4 py-2.5 text-sm"
-            />
+              <p className="text-center text-[11.5px] text-[#6E7280] pt-1 leading-relaxed">
+                {t(
+                  'আপনার ইমেইল আগে বা পরে অনুমোদিত হলে স্বয়ংক্রিয়ভাবে নির্ধারিত প্যানেল চালু হবে।',
+                  'Your workspace opens automatically as soon as your email is authorized.'
+                )}
+              </p>
+            </form>
+          )}
 
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                required
-                value={regPhone}
-                onChange={(e) => setRegPhone(e.target.value)}
-                placeholder={t('মোবাইল *', 'Phone *')}
-                className="soft-input px-3.5 py-2.5 font-num"
-              />
-              <input
-                required
-                type="password"
-                minLength={4}
-                value={regPin}
-                onChange={(e) => setRegPin(e.target.value)}
-                placeholder={t('পিন (৪+) *', 'PIN (4+) *')}
-                className="soft-input px-3.5 py-2.5 font-num"
-              />
-            </div>
-
-            {regRole === 'worker' && (
-              <div className="grid grid-cols-2 gap-2">
-                <select
-                  value={regAreaId}
-                  onChange={(e) => {
-                    setRegAreaId(e.target.value);
-                    setRegWard(1);
-                  }}
-                  className="soft-input px-3 py-2.5"
-                >
-                  {areas.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {areaName(a)}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={regWard}
-                  onChange={(e) => setRegWard(Number(e.target.value))}
-                  className="soft-input px-3 py-2.5"
-                >
-                  {wardsList.map((w) => (
-                    <option key={w} value={w}>
-                      {wardLabel(w)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            {regRole === 'admin' && (
-              <div className="rounded-2xl bg-[#F4F6FA] p-3 space-y-2">
-                <div className="text-[11px] font-bold text-[#1C1C2B]">
-                  {t('অ্যাডমিন পারমিশন ভেরিফিকেশন', 'Admin Permission Verification')}
+          {/* FORGOT / RESET PASSWORD FLOW */}
+          {mode === 'forgot' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between pb-2 border-b border-[#14161F]/[0.06]">
+                <div className="flex items-center gap-2 text-[14px] font-bold text-[#14161F]">
+                  <ShieldCheck className="h-4 w-4 text-[#14161F]" />
+                  {t('পাসওয়ার্ড রিসেট', 'Reset Password')}
                 </div>
-                <input
-                  value={regReason}
-                  onChange={(e) => setRegReason(e.target.value)}
-                  placeholder={t('পরিচয় / দায়িত্ব', 'Role / Reason')}
-                  className="w-full rounded-xl bg-white px-3 py-2 text-[#1C1C2B] focus:outline-none"
-                />
-                <input
-                  value={regInviteCode}
-                  onChange={(e) => setRegInviteCode(e.target.value)}
-                  placeholder={t('ইনভাইট কোড (ঐচ্ছিক)', 'Invite Code (optional)')}
-                  className="w-full rounded-xl bg-white px-3 py-2 font-num text-[#1C1C2B] focus:outline-none"
-                />
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className="text-[12px] font-medium text-[#6E7280] hover:text-[#14161F]"
+                >
+                  {t('লগইনে ফিরুন', 'Back to sign in')}
+                </button>
               </div>
-            )}
 
-            <button
-              type="submit"
-              disabled={busy}
-              className="w-full btn-ink-pill py-3.5 text-sm flex items-center justify-center gap-2"
-            >
-              {busy
-                ? t('প্রক্রিয়াধীন...', 'Creating...')
-                : regRole === 'admin'
-                ? t('অ্যাডমিন অনুরোধ পাঠান', 'Request Admin Access')
-                : t('অ্যাকাউন্ট তৈরি করুন', 'Create Account')}{' '}
-              <ArrowRight className="h-4 w-4 text-[#FFD52E]" />
-            </button>
-          </form>
-        )}
+              {forgotStep === 1 ? (
+                <form onSubmit={handleForgotRequest} className="space-y-4">
+                  <div>
+                    <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1.5">
+                      {t('নিবন্ধিত ইমেইল ঠিকানা', 'Registered Email')}
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="name@example.com"
+                      className="soft-input w-full px-3.5 py-2.5 text-[13.5px]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="btn-ink-pill w-full py-3 text-[13.5px]"
+                  >
+                    {busy ? t('অপেক্ষা করুন...', 'Sending...') : t('রিসেট অনুরোধ পাঠান', 'Continue')}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleResetSubmit} className="space-y-3.5">
+                  <div className="grid grid-cols-2 rounded-full bg-[#F4F3EF] p-1 border border-[#14161F]/[0.05]">
+                    <button
+                      type="button"
+                      onClick={() => setResetMethod('code')}
+                      className={`rounded-full py-1.5 text-[12px] font-semibold transition ${
+                        resetMethod === 'code' ? 'bg-[#14161F] text-white' : 'text-[#6E7280]'
+                      }`}
+                    >
+                      {t('৬ ডিজিট কোড', '6-Digit Code')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setResetMethod('recovery')}
+                      className={`rounded-full py-1.5 text-[12px] font-semibold transition ${
+                        resetMethod === 'recovery' ? 'bg-[#14161F] text-white' : 'text-[#6E7280]'
+                      }`}
+                    >
+                      {t('রিকভারি শব্দ', 'Recovery Word')}
+                    </button>
+                  </div>
+
+                  {resetMethod === 'code' ? (
+                    <div>
+                      <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1">
+                        {t('রিসেট কোড', '6-Digit Reset Code')}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={resetCode}
+                        onChange={(e) => setResetCode(e.target.value)}
+                        placeholder="123456"
+                        className="soft-input font-num w-full px-3.5 py-2.5 text-[14px] tracking-widest"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1">
+                        {t('আপনার গোপন রিকভারি শব্দ', 'Your Secret Recovery Word')}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={resetRecovery}
+                        onChange={(e) => setResetRecovery(e.target.value)}
+                        placeholder={t('অ্যাকাউন্ট খোলার সময় দেওয়া শব্দ', 'Word set during registration')}
+                        className="soft-input w-full px-3.5 py-2.5 text-[13.5px]"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-[12px] font-medium text-[#4A4D5A] mb-1">
+                      {t('নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)', 'New Password (min 6 chars)')}
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="••••••"
+                      className="soft-input w-full px-3.5 py-2.5 text-[13.5px]"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="btn-ink-pill w-full py-3 text-[13.5px]"
+                  >
+                    {busy ? t('আপডেট হচ্ছে...', 'Updating...') : t('নতুন পাসওয়ার্ড সেট করুন', 'Set New Password')}
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -38,12 +38,63 @@ export function initDatabase(dbFilePath = DB_PATH) {
       radius_m INTEGER NOT NULL DEFAULT 4000
     );
 
+    CREATE TABLE IF NOT EXISTS workspaces (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      owner_email TEXT NOT NULL,
+      created_by_email TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      recovery_hash TEXT DEFAULT '',
+      phone TEXT DEFAULT '',
+      home_lat REAL,
+      home_lng REAL,
+      home_label TEXT DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      last_lat REAL,
+      last_lng REAL,
+      last_accuracy REAL,
+      last_seen_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS email_grants (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      role TEXT NOT NULL CHECK(role IN ('super_admin', 'admin', 'sub_admin', 'worker')),
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+      assigned_area_id TEXT REFERENCES areas(id),
+      assigned_ward_no INTEGER DEFAULT 1,
+      granted_by_email TEXT NOT NULL,
+      note TEXT DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS password_resets (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      code TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS workers (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
+      email TEXT DEFAULT '',
       phone TEXT NOT NULL UNIQUE,
       pin TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'worker' CHECK(role IN ('admin', 'worker')),
+      role TEXT NOT NULL DEFAULT 'worker',
+      workspace_id TEXT NOT NULL DEFAULT 'ws-master',
       assigned_area_id TEXT REFERENCES areas(id),
       assigned_ward_no INTEGER,
       home_lat REAL,
@@ -188,6 +239,17 @@ export function initDatabase(dbFilePath = DB_PATH) {
   }
   ensureColumn(db, 'workers', "admin_status TEXT NOT NULL DEFAULT 'approved'");
   ensureColumn(db, 'workers', "request_note TEXT DEFAULT ''");
+  ensureColumn(db, 'workers', "email TEXT DEFAULT ''");
+  ensureColumn(db, 'workers', "workspace_id TEXT NOT NULL DEFAULT 'ws-master'");
+  ensureColumn(db, 'field_sessions', "workspace_id TEXT NOT NULL DEFAULT 'ws-master'");
+  ensureColumn(db, 'beneficiaries', "workspace_id TEXT NOT NULL DEFAULT 'ws-master'");
+  ensureColumn(db, 'audit_logs', "workspace_id TEXT NOT NULL DEFAULT 'ws-master'");
+
+  // Ensure Master Workspace for Super Admin (fardintanvir286@gmail.com)
+  db.prepare(`
+    INSERT OR IGNORE INTO workspaces (id, name, owner_email, created_by_email)
+    VALUES ('ws-master', 'ত্রিশাল মাস্টার ওয়ার্কস্পেস', 'fardintanvir286@gmail.com', 'fardintanvir286@gmail.com')
+  `).run();
 
   // Seed Trishal areas
   const insertArea = db.prepare(`

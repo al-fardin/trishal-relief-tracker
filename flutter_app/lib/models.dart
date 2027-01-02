@@ -1,3 +1,175 @@
+class AuthUserModel {
+  final String id;
+  final String name;
+  final String email;
+  final String phone;
+  final String role; // super_admin | admin | sub_admin | worker | unassigned
+  final String? workspaceId;
+  final String? workspaceName;
+  final String assignedAreaId;
+  final int assignedWardNo;
+  final String areaNameBn;
+  final String areaNameEn;
+  final double? areaCenterLat;
+  final double? areaCenterLng;
+  final double? lastLat;
+  final double? lastLng;
+  final bool canManageAdmins;
+  final bool canManageSubAdmins;
+  final bool canManageWorkers;
+  final bool canViewAdminPanel;
+
+  AuthUserModel({
+    required this.id,
+    required this.name,
+    required this.email,
+    this.phone = '',
+    required this.role,
+    this.workspaceId,
+    this.workspaceName,
+    this.assignedAreaId = 'trishal-pourashava',
+    this.assignedWardNo = 1,
+    this.areaNameBn = '',
+    this.areaNameEn = '',
+    this.areaCenterLat,
+    this.areaCenterLng,
+    this.lastLat,
+    this.lastLng,
+    this.canManageAdmins = false,
+    this.canManageSubAdmins = false,
+    this.canManageWorkers = false,
+    this.canViewAdminPanel = false,
+  });
+
+  bool get isSuperAdmin => role == 'super_admin';
+  bool get isAdmin => role == 'admin';
+  bool get isSubAdmin => role == 'sub_admin';
+  bool get isWorker => role == 'worker';
+  bool get isUnassigned => role == 'unassigned';
+
+  factory AuthUserModel.fromJson(Map<String, dynamic> j) {
+    final perms = Map<String, dynamic>.from((j['permissions'] as Map?) ?? {});
+    final role = j['role']?.toString() ?? 'unassigned';
+    return AuthUserModel(
+      id: j['id']?.toString() ?? '',
+      name: j['name']?.toString() ?? '',
+      email: j['email']?.toString() ?? '',
+      phone: j['phone']?.toString() ?? '',
+      role: role,
+      workspaceId: j['workspace_id']?.toString(),
+      workspaceName: j['workspace_name']?.toString(),
+      assignedAreaId: j['assigned_area_id']?.toString() ?? 'trishal-pourashava',
+      assignedWardNo: (j['assigned_ward_no'] as num?)?.toInt() ?? 1,
+      areaNameBn: j['area_name_bn']?.toString() ?? '',
+      areaNameEn: j['area_name_en']?.toString() ?? '',
+      areaCenterLat: (j['area_center_lat'] as num?)?.toDouble(),
+      areaCenterLng: (j['area_center_lng'] as num?)?.toDouble(),
+      lastLat: (j['last_lat'] as num?)?.toDouble(),
+      lastLng: (j['last_lng'] as num?)?.toDouble(),
+      canManageAdmins: perms['can_manage_admins'] == true || role == 'super_admin',
+      canManageSubAdmins: perms['can_manage_sub_admins'] == true || role == 'super_admin' || role == 'admin',
+      canManageWorkers: perms['can_manage_workers'] == true || role == 'super_admin' || role == 'admin' || role == 'sub_admin',
+      canViewAdminPanel: perms['can_view_admin_panel'] == true || role == 'super_admin' || role == 'admin' || role == 'sub_admin',
+    );
+  }
+}
+
+class WorkspaceSummaryModel {
+  final String id;
+  final String name;
+  final String ownerEmail;
+  final int subAdminsCount;
+  final int workersCount;
+  final int beneficiariesCount;
+  final int activeSessionsCount;
+
+  WorkspaceSummaryModel({
+    required this.id,
+    required this.name,
+    required this.ownerEmail,
+    this.subAdminsCount = 0,
+    this.workersCount = 0,
+    this.beneficiariesCount = 0,
+    this.activeSessionsCount = 0,
+  });
+
+  factory WorkspaceSummaryModel.fromJson(Map<String, dynamic> j) => WorkspaceSummaryModel(
+        id: j['id']?.toString() ?? '',
+        name: j['name']?.toString() ?? '',
+        ownerEmail: j['owner_email']?.toString() ?? '',
+        subAdminsCount: (j['sub_admins_count'] as num?)?.toInt() ?? 0,
+        workersCount: (j['workers_count'] as num?)?.toInt() ?? 0,
+        beneficiariesCount: (j['beneficiaries_count'] as num?)?.toInt() ?? 0,
+        activeSessionsCount: (j['active_sessions_count'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class EmailGrantModel {
+  final String id;
+  final String email;
+  final String role;
+  final String workspaceId;
+  final String workspaceName;
+  final String areaNameBn;
+  final int assignedWardNo;
+  final String note;
+  final bool isActive;
+  final String? userId;
+  final String? accountName;
+  final int totalSubmissions;
+
+  EmailGrantModel({
+    required this.id,
+    required this.email,
+    required this.role,
+    required this.workspaceId,
+    this.workspaceName = '',
+    this.areaNameBn = '',
+    this.assignedWardNo = 1,
+    this.note = '',
+    this.isActive = true,
+    this.userId,
+    this.accountName,
+    this.totalSubmissions = 0,
+  });
+
+  factory EmailGrantModel.fromJson(Map<String, dynamic> j) => EmailGrantModel(
+        id: j['id']?.toString() ?? '',
+        email: j['email']?.toString() ?? '',
+        role: j['role']?.toString() ?? 'worker',
+        workspaceId: j['workspace_id']?.toString() ?? '',
+        workspaceName: j['workspace_name']?.toString() ?? '',
+        areaNameBn: j['area_name_bn']?.toString() ?? '',
+        assignedWardNo: (j['assigned_ward_no'] as num?)?.toInt() ?? 1,
+        note: j['note']?.toString() ?? '',
+        isActive: j['is_active'] == 1 || j['is_active'] == true,
+        userId: j['user_id']?.toString(),
+        accountName: j['account_name']?.toString(),
+        totalSubmissions: (j['total_submissions'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class ActiveResetModel {
+  final String id;
+  final String email;
+  final String code;
+  final String expiresAt;
+
+  ActiveResetModel({
+    required this.id,
+    required this.email,
+    required this.code,
+    required this.expiresAt,
+  });
+
+  factory ActiveResetModel.fromJson(Map<String, dynamic> j) => ActiveResetModel(
+        id: j['id']?.toString() ?? '',
+        email: j['email']?.toString() ?? '',
+        code: j['code']?.toString() ?? '',
+        expiresAt: j['expires_at']?.toString() ?? '',
+      );
+}
+
 class AreaModel {
   final String id;
   final String nameBn;
@@ -37,11 +209,9 @@ class AreaModel {
 class WorkerModel {
   final String id;
   final String name;
+  final String email;
   final String phone;
-  final String pin;
   final String role;
-  final String adminStatus;
-  final String requestNote;
   final String assignedAreaId;
   final int assignedWardNo;
   final String areaNameBn;
@@ -59,11 +229,9 @@ class WorkerModel {
   WorkerModel({
     required this.id,
     required this.name,
-    required this.phone,
-    this.pin = '1234',
+    this.email = '',
+    this.phone = '',
     this.role = 'worker',
-    this.adminStatus = 'approved',
-    this.requestNote = '',
     required this.assignedAreaId,
     required this.assignedWardNo,
     this.areaNameBn = '',
@@ -82,11 +250,9 @@ class WorkerModel {
   factory WorkerModel.fromJson(Map<String, dynamic> j) => WorkerModel(
         id: j['id']?.toString() ?? '',
         name: j['name']?.toString() ?? '',
+        email: j['email']?.toString() ?? '',
         phone: j['phone']?.toString() ?? '',
-        pin: j['pin']?.toString() ?? '1234',
         role: j['role']?.toString() ?? 'worker',
-        adminStatus: j['admin_status']?.toString() ?? 'approved',
-        requestNote: j['request_note']?.toString() ?? '',
         assignedAreaId: j['assigned_area_id']?.toString() ?? 'trishal-pourashava',
         assignedWardNo: (j['assigned_ward_no'] as num?)?.toInt() ?? 1,
         areaNameBn: j['area_name_bn']?.toString() ?? '',
@@ -318,26 +484,32 @@ class BeneficiaryModel {
 class StatsModel {
   final int activeWorkers;
   final int totalBeneficiaries;
+  final int approved;
+  final int pending;
   final int criticalEligible;
   final int flagged;
-  final int aidDeprivedCount;
+  final int avgTrustScore;
   final int totalDistanceM;
 
   StatsModel({
     this.activeWorkers = 0,
     this.totalBeneficiaries = 0,
+    this.approved = 0,
+    this.pending = 0,
     this.criticalEligible = 0,
     this.flagged = 0,
-    this.aidDeprivedCount = 0,
+    this.avgTrustScore = 0,
     this.totalDistanceM = 0,
   });
 
   factory StatsModel.fromJson(Map<String, dynamic> j) => StatsModel(
         activeWorkers: (j['active_workers'] as num?)?.toInt() ?? 0,
         totalBeneficiaries: (j['total_beneficiaries'] as num?)?.toInt() ?? 0,
+        approved: (j['approved'] as num?)?.toInt() ?? 0,
+        pending: (j['pending'] as num?)?.toInt() ?? 0,
         criticalEligible: (j['critical_eligible'] as num?)?.toInt() ?? 0,
         flagged: (j['flagged'] as num?)?.toInt() ?? 0,
-        aidDeprivedCount: (j['aid_deprived_count'] as num?)?.toInt() ?? 0,
+        avgTrustScore: (j['avg_trust_score'] as num?)?.toInt() ?? 0,
         totalDistanceM: (j['total_distance_m'] as num?)?.toInt() ?? 0,
       );
 }

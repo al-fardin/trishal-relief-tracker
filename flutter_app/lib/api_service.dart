@@ -7,11 +7,44 @@ import 'config.dart';
 import 'models.dart';
 
 class ApiService {
+  static const _tokenKey = 'trishal_fl_auth_token_v2';
+  static const _wsOverrideKey = 'trishal_fl_ws_override_v2';
   static const _locQueueKey = 'trishal_fl_loc_queue';
   static const _subQueueKey = 'trishal_fl_sub_queue';
   static Timer? _keepAliveTimer;
 
-  /// Pings Render backend every 10 minutes while app is active so free-tier stays responsive
+  static String _token = '';
+  static String _workspaceOverride = '';
+
+  static String get authToken => _token;
+  static String get workspaceOverride => _workspaceOverride;
+
+  static Future<void> loadSessionPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    _token = prefs.getString(_tokenKey) ?? '';
+    _workspaceOverride = prefs.getString(_wsOverrideKey) ?? '';
+  }
+
+  static Future<void> setAuthToken(String token) async {
+    _token = token;
+    final prefs = await SharedPreferences.getInstance();
+    if (token.isEmpty) {
+      await prefs.remove(_tokenKey);
+    } else {
+      await prefs.setString(_tokenKey, token);
+    }
+  }
+
+  static Future<void> setWorkspaceOverride(String wsId) async {
+    _workspaceOverride = wsId;
+    final prefs = await SharedPreferences.getInstance();
+    if (wsId.isEmpty) {
+      await prefs.remove(_wsOverrideKey);
+    } else {
+      await prefs.setString(_wsOverrideKey, wsId);
+    }
+  }
+
   static void startKeepAlivePing() {
     _keepAliveTimer?.cancel();
     _keepAliveTimer = Timer.periodic(const Duration(minutes: 10), (_) {
@@ -30,7 +63,6 @@ class ApiService {
     }
   }
 
-  /// Resilient request wrapper that retries once on Render cold-start timeout/502/503
   static Future<Map<String, dynamic>> _request(
     String method,
     String path, {
@@ -38,7 +70,9 @@ class ApiService {
     Map<String, String>? query,
   }) async {
     final uri = Uri.parse('${AppConfig.baseUrl}$path').replace(queryParameters: query);
-    final headers = {'Content-Type': 'application/json'};
+    final headers = <String, String>{'Content-Type': 'application/json'};
+    if (_token.isNotEmpty) headers['Authorization'] = 'Bearer $_token';
+    if (_workspaceOverride.isNotEmpty) headers['x-workspace-id'] = _workspaceOverride;
 
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
@@ -47,6 +81,7 @@ class ApiService {
           'GET' => http.get(uri, headers: headers),
           'POST' => http.post(uri, headers: headers, body: jsonEncode(body ?? {})),
           'PATCH' => http.patch(uri, headers: headers, body: jsonEncode(body ?? {})),
+          'DELETE' => http.delete(uri, headers: headers),
           _ => http.get(uri, headers: headers),
         };
         res = await future.timeout(const Duration(seconds: 25));
@@ -73,9 +108,161 @@ class ApiService {
   }
 
   static WebSocketChannel connectWebSocket() {
-    return WebSocketChannel.connect(Uri.parse(AppConfig.wsUrl));
+    final q = <String, String>{'token': _token};
+    if (_workspaceOverride.isNotEmpty) q['workspace_id'] = _workspaceOverride;
+    final uri = Uri.parse(AppConfig.wsUrl).replace(queryParameters: q);
+    return WebSocketChannel.connect(uri);
   }
 
+  // --- AUTH ---
+  static Future<({AuthUserModel user, SessionModel? activeSession, String token})> login(
+    String email,
+    String password,
+  ) async {
+    final data = await _request('POST', '/api/auth/login', body: {'email': email.trim(), 'password': password});
+    final token = data['token']?.toString() ?? '';
+    await setAuthToken(token);
+    await setWorkspaceOverride('');
+    return (
+      user: AuthUserModel.fromJson(Map<String, dynamic>.from(data['user'] as Map)),
+      activeSession: data['activeSession'] != null
+          ? SessionModel.fromJson(Map<String, dynamic>.from(data['activeSession'] as Map))
+          : null,
+      token: token,
+    );
+  }
+
+  static Future<({AuthUserModel user, SessionModel? activeSession, String token})> register({
+    required String name,
+    required String email,
+    required String password,
+    String recoveryAnswer = '',
+  }) async {
+    final data = await _request('POST', '/api/auth/register', body: {
+      'name': name.trim(),
+      'email': email.trim(),
+      'password': password,
+      'recovery_answer': recoveryAnswer.trim(),
+    });
+    final token = data['token']?.toString() ?? '';
+    await setAuthToken(token);
+    await setWorkspaceOverride('');
+    return (
+      user: AuthUserModel.fromJson(Map<String, dynamic>.from(data['user'] as Map)),
+      activeSession: data['activeSession'] != null
+          ? SessionModel.fromJson(Map<String, dynamic>.from(data['activeSession'] as Map))
+          : null,
+      token: token,
+    );
+  }
+
+  static Future<({AuthUserModel user, SessionModel? activeSession})> me() async {
+    final data = await _request('GET', '/api/auth/me');
+    return (
+      user: AuthUserModel.fromJson(Map<String, dynamic>.from(data['user'] as Map)),
+      activeSession: data['activeSession'] != null
+          ? SessionModel.fromJson(Map<String, dynamic>.from(data['activeSession'] as Map))
+          : null,
+    );
+  }
+
+  static Future<Map<String, dynamic>> forgotPassword(String email) {
+    return _request('POST', '/api/auth/forgot-password', body: {'email': email.trim()});
+  }
+
+  static Future<Map<String, dynamic>> resetPassword({
+    required String email,
+    String? code,
+    String? recoveryAnswer,
+    required String newPassword,
+  }) {
+    return _request('POST', '/api/auth/reset-password', body: {
+      'email': email.trim(),
+      if (code != null && code.isNotEmpty) 'code': code.trim(),
+      if (recoveryAnswer != null && recoveryAnswer.isNotEmpty) 'recovery_answer': recoveryAnswer.trim(),
+      'new_password': newPassword,
+    });
+  }
+
+  // --- SUPER ADMIN ONLY ---
+  static Future<({
+    List<WorkspaceSummaryModel> workspaces,
+    List<EmailGrantModel> adminGrants,
+    List<ActiveResetModel> activeResets,
+  })> getSuperOverview() async {
+    final data = await _request('GET', '/api/super/overview');
+    return (
+      workspaces: (data['workspaces'] as List<dynamic>? ?? [])
+          .map((e) => WorkspaceSummaryModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      adminGrants: (data['admin_grants'] as List<dynamic>? ?? [])
+          .map((e) => EmailGrantModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      activeResets: (data['active_resets'] as List<dynamic>? ?? [])
+          .map((e) => ActiveResetModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+    );
+  }
+
+  static Future<void> grantAdminAccess({required String email, String workspaceName = '', String note = ''}) async {
+    await _request('POST', '/api/super/admins', body: {
+      'email': email.trim(),
+      if (workspaceName.trim().isNotEmpty) 'workspace_name': workspaceName.trim(),
+      if (note.trim().isNotEmpty) 'note': note.trim(),
+    });
+  }
+
+  static Future<void> revokeAdminAccess(String grantId) async {
+    await _request('DELETE', '/api/super/admins/$grantId');
+  }
+
+  // --- WORKSPACE TEAM MANAGEMENT ---
+  static Future<({
+    WorkspaceSummaryModel? workspace,
+    bool canManageSubAdmins,
+    List<EmailGrantModel> subAdmins,
+    List<EmailGrantModel> workers,
+    List<ActiveResetModel> activeResets,
+  })> getWorkspaceMembers() async {
+    final data = await _request('GET', '/api/workspace/members');
+    return (
+      workspace: data['workspace'] != null
+          ? WorkspaceSummaryModel.fromJson(Map<String, dynamic>.from(data['workspace'] as Map))
+          : null,
+      canManageSubAdmins: data['can_manage_sub_admins'] == true,
+      subAdmins: (data['sub_admins'] as List<dynamic>? ?? [])
+          .map((e) => EmailGrantModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      workers: (data['workers'] as List<dynamic>? ?? [])
+          .map((e) => EmailGrantModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      activeResets: (data['active_resets'] as List<dynamic>? ?? [])
+          .map((e) => ActiveResetModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+    );
+  }
+
+  static Future<void> grantWorkspaceMember({
+    required String email,
+    required String role,
+    String assignedAreaId = 'trishal-pourashava',
+    int assignedWardNo = 1,
+    String note = '',
+  }) async {
+    await _request('POST', '/api/workspace/members', body: {
+      'email': email.trim(),
+      'role': role,
+      'assigned_area_id': assignedAreaId,
+      'assigned_ward_no': assignedWardNo,
+      'note': note.trim(),
+    });
+  }
+
+  static Future<void> revokeWorkspaceMember(String grantId) async {
+    await _request('DELETE', '/api/workspace/members/$grantId');
+  }
+
+  // --- AREAS & SURVEY DATA ---
   static Future<List<AreaModel>> getAreas() async {
     final data = await _request('GET', '/api/areas');
     return (data['areas'] as List<dynamic>? ?? [])
@@ -99,62 +286,6 @@ class ApiService {
         .toList();
   }
 
-  static Future<void> createWorker(Map<String, dynamic> payload) async {
-    await _request('POST', '/api/workers', body: payload);
-  }
-
-  static Future<({WorkerModel user, SessionModel? activeSession})> login(String phone, String pin) async {
-    final data = await _request('POST', '/api/auth/login', body: {'phone': phone, 'pin': pin});
-    return (
-      user: WorkerModel.fromJson(Map<String, dynamic>.from(data['user'] as Map)),
-      activeSession: data['activeSession'] != null
-          ? SessionModel.fromJson(Map<String, dynamic>.from(data['activeSession'] as Map))
-          : null,
-    );
-  }
-
-  static Future<Map<String, dynamic>> register({
-    required String name,
-    required String phone,
-    required String pin,
-    required String role,
-    required String assignedAreaId,
-    required int assignedWardNo,
-    String inviteCode = '',
-    String requestNote = '',
-  }) async {
-    return _request('POST', '/api/auth/register', body: {
-      'name': name,
-      'phone': phone,
-      'pin': pin,
-      'role': role,
-      'assigned_area_id': assignedAreaId,
-      'assigned_ward_no': assignedWardNo,
-      'invite_code': inviteCode,
-      'request_note': requestNote,
-    });
-  }
-
-  static Future<({List<WorkerModel> pending, List<WorkerModel> admins})> getAdminRequests() async {
-    final data = await _request('GET', '/api/admin/requests');
-    return (
-      pending: (data['pending'] as List<dynamic>? ?? [])
-          .map((e) => WorkerModel.fromJson(Map<String, dynamic>.from(e as Map)))
-          .toList(),
-      admins: (data['admins'] as List<dynamic>? ?? [])
-          .map((e) => WorkerModel.fromJson(Map<String, dynamic>.from(e as Map)))
-          .toList(),
-    );
-  }
-
-  static Future<void> decideAdminRequest(String id, String decision) async {
-    await _request('PATCH', '/api/admin/requests/$id', body: {'decision': decision});
-  }
-
-  static Future<void> promoteUserRole(String id, String role) async {
-    await _request('PATCH', '/api/admin/promote/$id', body: {'role': role});
-  }
-
   static Future<List<SessionModel>> getSessions({String? workerId}) async {
     final q = <String, String>{};
     if (workerId != null && workerId.isNotEmpty) q['worker_id'] = workerId;
@@ -165,7 +296,6 @@ class ApiService {
   }
 
   static Future<SessionModel> startSession({
-    required String workerId,
     required String areaId,
     required int wardNo,
     required double lat,
@@ -174,7 +304,6 @@ class ApiService {
     String source = 'gps',
   }) async {
     final data = await _request('POST', '/api/sessions/start', body: {
-      'worker_id': workerId,
       'area_id': areaId,
       'ward_no': wardNo,
       'lat': lat,

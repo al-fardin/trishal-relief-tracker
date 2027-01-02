@@ -1,3 +1,76 @@
+export type AppRole = 'super_admin' | 'admin' | 'sub_admin' | 'worker' | 'unassigned';
+
+export interface UserPermissions {
+  can_manage_admins: boolean;
+  can_manage_sub_admins: boolean;
+  can_manage_workers: boolean;
+  can_view_admin_panel: boolean;
+  can_submit_field_data: boolean;
+}
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  role: AppRole;
+  workspace_id: string | null;
+  workspace_name: string | null;
+  assigned_area_id: string;
+  assigned_ward_no: number;
+  area_name_bn: string;
+  area_name_en: string;
+  area_center_lat: number;
+  area_center_lng: number;
+  last_lat: number | null;
+  last_lng: number | null;
+  has_recovery?: boolean;
+  permissions: UserPermissions;
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  owner_email: string;
+  created_by_email: string;
+  is_active: number;
+  created_at: string;
+  sub_admins_count: number;
+  workers_count: number;
+  beneficiaries_count: number;
+  active_sessions_count: number;
+}
+
+export interface EmailGrant {
+  id: string;
+  email: string;
+  role: 'super_admin' | 'admin' | 'sub_admin' | 'worker';
+  workspace_id: string;
+  workspace_name?: string;
+  assigned_area_id?: string;
+  assigned_ward_no?: number;
+  area_name_bn?: string;
+  area_name_en?: string;
+  granted_by_email: string;
+  note: string;
+  is_active: number;
+  created_at: string;
+  user_id?: string | null;
+  account_name?: string | null;
+  account_phone?: string | null;
+  account_created_at?: string | null;
+  total_submissions?: number;
+  total_walked_m?: number;
+}
+
+export interface ActivePasswordReset {
+  id: string;
+  email: string;
+  code: string;
+  expires_at: string;
+  created_at: string;
+}
+
 export interface Area {
   id: string;
   name_bn: string;
@@ -17,9 +90,10 @@ export interface Area {
 export interface Worker {
   id: string;
   name: string;
+  email?: string;
   phone: string;
-  pin?: string;
-  role: 'admin' | 'worker';
+  role: string;
+  workspace_id?: string;
   assigned_area_id: string;
   assigned_ward_no: number;
   area_name_bn?: string;
@@ -30,8 +104,6 @@ export interface Worker {
   home_lat: number | null;
   home_lng: number | null;
   home_label?: string;
-  admin_status?: 'approved' | 'pending' | 'rejected';
-  request_note?: string;
   is_active: number;
   last_lat: number | null;
   last_lng: number | null;

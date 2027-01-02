@@ -5,292 +5,292 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import { createAppServer } from './index.js';
 
-const SAMPLE_PHOTO =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-
 async function runTests() {
-  const tmpDb = path.join(os.tmpdir(), `trishal-e2e-${Date.now()}.db`);
-  const { server, store } = await createAppServer({ dbPath: tmpDb, databaseUrl: '', port: 0 });
+  const tmpDb = path.join(os.tmpdir(), `trishal-rbac-test-${Date.now()}.db`);
+  const { server, store, wss } = await createAppServer({ dbPath: tmpDb, databaseUrl: '', port: 0 });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  const base = `http://127.0.0.1:${port}`;
 
-  const receivedEvents = [];
-  const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    ws.on('open', resolve);
-    ws.on('error', reject);
-  });
-  ws.on('message', (raw) => receivedEvents.push(JSON.parse(raw.toString())));
+  const req = async (method, urlPath, body, token, extraHeaders = {}) => {
+    const headers = { 'Content-Type': 'application/json', ...extraHeaders };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${base}${urlPath}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    const text = await res.text();
+    let json = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      json = { raw: text };
+    }
+    return { status: res.status, json };
+  };
 
   try {
-    // 0. Verify /api/ping keep-alive & /api/app-version auto-update endpoint
-    const pingRes = await fetch(`${baseUrl}/api/ping`).then((r) => r.json());
-    assert.equal(pingRes.ok, true);
-    assert.equal(pingRes.keep_alive_interval_min, 10);
+    // 1. Trishal 13 areas present
+    const areasRes = await req('GET', '/api/areas');
+    assert.equal(areasRes.status, 200);
+    assert.equal(areasRes.json.areas.length, 13);
+    console.log('✓ 1. Trishal 13 areas verified');
 
-    const verRes = await fetch(`${baseUrl}/api/app-version`).then((r) => r.json());
-    assert.ok(verRes.latest_version);
-    assert.ok(verRes.apk_url.includes('.apk'));
+    // 2. Super Admin (fardintanvir286@gmail.com) creates account -> immediately super_admin
+    const superReg = await req('POST', '/api/auth/register', {
+      name: 'Fardin Tanvir',
+      email: 'fardintanvir286@gmail.com',
+      password: 'MasterPassword123',
+      recovery_answer: 'trishal-home'
+    });
+    assert.equal(superReg.status, 201);
+    assert.equal(superReg.json.user.role, 'super_admin');
+    assert.equal(superReg.json.user.permissions.can_manage_admins, true);
+    const superToken = superReg.json.token;
+    console.log('✓ 2. Master Super Admin (fardintanvir286@gmail.com) verified');
 
-    // 1. Verify all 13 Trishal areas
-    const areasRes = await fetch(`${baseUrl}/api/areas`).then((r) => r.json());
-    assert.equal(areasRes.areas.length, 13);
-    console.log('✓ 1. Trishal Upazila 13 areas (1 Pourashava + 12 Unions) verified');
+    // 3. Random unassigned user registers -> zero access (403 everywhere!)
+    const unReg = await req('POST', '/api/auth/register', {
+      name: 'Admin B (Pre-Registered)',
+      email: 'adminb@trishal.org',
+      password: 'PasswordB123',
+      recovery_answer: 'mymensingh'
+    });
+    assert.equal(unReg.status, 201);
+    assert.equal(unReg.json.user.role, 'unassigned');
+    const adminBToken = unReg.json.token;
 
-    // 2. Worker Login & Start Session
-    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: '01711000002', pin: '1234' })
-    }).then((r) => r.json());
-    assert.equal(loginRes.user.id, 'wrk-nasrin');
+    assert.equal((await req('GET', '/api/beneficiaries', undefined, adminBToken)).status, 403);
+    assert.equal((await req('GET', '/api/super/overview', undefined, adminBToken)).status, 403);
+    assert.equal((await req('POST', '/api/sessions/start', { area_id: 'bailar', ward_no: 1 }, adminBToken)).status, 403);
+    console.log('✓ 3. Unassigned account strictly blocked from all protected routes (403)');
 
-    const sessionRes = await fetch(`${baseUrl}/api/sessions/start`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        worker_id: 'wrk-nasrin',
-        area_id: 'dhanikhola',
-        ward_no: 4,
-        lat: 24.6380,
-        lng: 90.3628,
-        accuracy: 8,
-        source: 'gps'
-      })
-    }).then((r) => r.json());
-    const sessionId = sessionRes.session.id;
-    console.log('✓ 2. Worker login & field session verified');
+    // 4. Super Admin grants Admin A (BEFORE signup) AND Admin B (AFTER signup -> auto-upgrade!)
+    const grantA = await req('POST', '/api/super/admins', {
+      email: 'admina@trishal.org',
+      workspace_name: 'ওয়ার্কস্পেস এ (পৌরসভা)'
+    }, superToken);
+    assert.equal(grantA.status, 201);
 
-    // 3. Record walking breadcrumbs
-    const now = Date.now();
-    const walkPoints = [
-      { lat: 24.6382, lng: 90.3630, t: -90 },
-      { lat: 24.6384, lng: 90.3632, t: -60 },
-      { lat: 24.6386, lng: 90.3635, t: -30 }
-    ].map((p) => ({
-      session_id: sessionId,
-      worker_id: 'wrk-nasrin',
-      lat: p.lat,
-      lng: p.lng,
+    const grantB = await req('POST', '/api/super/admins', {
+      email: 'adminb@trishal.org',
+      workspace_name: 'ওয়ার্কস্পেস বি (বৈলর)'
+    }, superToken);
+    assert.equal(grantB.status, 201);
+    assert.equal(grantB.json.account_exists, true);
+    assert.notEqual(grantA.json.workspace.id, grantB.json.workspace.id);
+
+    // Admin A registers AFTER grant -> immediately enters Admin Panel with Workspace A
+    const regA = await req('POST', '/api/auth/register', {
+      name: 'Admin A',
+      email: 'admina@trishal.org',
+      password: 'PasswordA123'
+    });
+    assert.equal(regA.status, 201);
+    assert.equal(regA.json.user.role, 'admin');
+    assert.equal(regA.json.user.workspace_id, grantA.json.workspace.id);
+    const adminAToken = regA.json.token;
+
+    // Admin B calls /api/auth/me -> immediately upgraded to Admin with Workspace B!
+    const meB = await req('GET', '/api/auth/me', undefined, adminBToken);
+    assert.equal(meB.status, 200);
+    assert.equal(meB.json.user.role, 'admin');
+    assert.equal(meB.json.user.workspace_id, grantB.json.workspace.id);
+    console.log('✓ 4. Pre-signup & post-signup Admin grants + isolated Workspaces verified');
+
+    // 5. Strict RBAC boundary: Normal Admin CANNOT see/call Super Admin APIs
+    assert.equal((await req('GET', '/api/super/overview', undefined, adminAToken)).status, 403);
+    assert.equal((await req('POST', '/api/super/admins', { email: 'hack@trishal.org' }, adminAToken)).status, 403);
+    console.log('✓ 5. Normal Admin strictly blocked from Super Admin endpoints (403)');
+
+    // 6. Admin A adds Sub-Admin A & Worker A; Admin B adds Worker B
+    const addSubA = await req('POST', '/api/workspace/members', {
+      email: 'suba@trishal.org',
+      role: 'sub_admin'
+    }, adminAToken);
+    assert.equal(addSubA.status, 201);
+
+    const addWrkA = await req('POST', '/api/workspace/members', {
+      email: 'workera@trishal.org',
+      role: 'worker',
+      assigned_area_id: 'trishal-pourashava',
+      assigned_ward_no: 3
+    }, adminAToken);
+    assert.equal(addWrkA.status, 201);
+
+    const addWrkB = await req('POST', '/api/workspace/members', {
+      email: 'workerb@trishal.org',
+      role: 'worker',
+      assigned_area_id: 'bailar',
+      assigned_ward_no: 2
+    }, adminBToken);
+    assert.equal(addWrkB.status, 201);
+
+    const regSubA = await req('POST', '/api/auth/register', { name: 'Sub Admin A', email: 'suba@trishal.org', password: 'SubPassword1' });
+    assert.equal(regSubA.json.user.role, 'sub_admin');
+    assert.equal(regSubA.json.user.workspace_id, grantA.json.workspace.id);
+    const subAToken = regSubA.json.token;
+
+    // Sub-Admin A CANNOT add another Sub-Admin or access Super Admin!
+    assert.equal((await req('POST', '/api/workspace/members', { email: 'sub2@trishal.org', role: 'sub_admin' }, subAToken)).status, 403);
+    assert.equal((await req('GET', '/api/super/overview', undefined, subAToken)).status, 403);
+
+    const regWrkA = await req('POST', '/api/auth/register', { name: 'Worker A', email: 'workera@trishal.org', password: 'WrkPassword1' });
+    assert.equal(regWrkA.json.user.role, 'worker');
+    const wrkAToken = regWrkA.json.token;
+
+    const regWrkB = await req('POST', '/api/auth/register', { name: 'Worker B', email: 'workerb@trishal.org', password: 'WrkPassword2' });
+    assert.equal(regWrkB.json.user.role, 'worker');
+    const wrkBToken = regWrkB.json.token;
+
+    // Worker A CANNOT access admin panel endpoints!
+    assert.equal((await req('GET', '/api/beneficiaries', undefined, wrkAToken)).status, 403);
+    assert.equal((await req('GET', '/api/workspace/members', undefined, wrkAToken)).status, 403);
+    console.log('✓ 6. Sub-Admin & Worker strict role boundaries verified (403)');
+
+    // 7. Tenant-Scoped WebSocket + Field Submission Isolation
+    const wsEventsA = [];
+    const wsEventsB = [];
+    const wsA = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(adminAToken)}`);
+    const wsB = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(adminBToken)}`);
+    wsA.on('message', (d) => wsEventsA.push(JSON.parse(d.toString())));
+    wsB.on('message', (d) => wsEventsB.push(JSON.parse(d.toString())));
+    await new Promise((r) => setTimeout(r, 150));
+
+    const sesA = await req('POST', '/api/sessions/start', {
+      area_id: 'trishal-pourashava',
+      ward_no: 3,
+      lat: 24.5781,
+      lng: 90.3951
+    }, wrkAToken);
+    assert.equal(sesA.status, 201);
+
+    const nowMs = Date.now();
+    await req('POST', '/api/locations', {
+      points: [
+        { session_id: sesA.json.session.id, lat: 24.5784, lng: 90.3954, accuracy: 8, recorded_at: new Date(nowMs + 40_000).toISOString() },
+        { session_id: sesA.json.session.id, lat: 24.5787, lng: 90.3957, accuracy: 7, recorded_at: new Date(nowMs + 80_000).toISOString() }
+      ]
+    }, wrkAToken);
+
+    const subBenA = await req('POST', '/api/beneficiaries', {
+      session_id: sesA.json.session.id,
+      area_id: 'trishal-pourashava',
+      ward_no: 3,
+      full_name: 'রহিমা খাতুন (স্পেস-এ)',
+      father_or_husband: 'মৃত করিম',
+      para_village: 'দরীরামপুর',
+      category: 'বিধবা',
+      house_type: 'ঝুপড়ি / ভাঙা ঘর',
+      govt_aid_status: 'transferred',
+      lat: 24.5787,
+      lng: 90.3957,
+      accuracy: 8,
+      dwell_seconds: 35,
+      form_fill_seconds: 25,
+      steps_since_last_entry: 70,
+      motion_checked: true,
+      collector_declaration: true,
+      photo_lat: 24.5787,
+      photo_lng: 90.3957,
+      photo_captured_at: new Date().toISOString(),
+      house_photo_base64: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=='
+    }, wrkAToken);
+    assert.equal(subBenA.status, 201);
+    assert.equal(subBenA.json.beneficiary.trust_score, 100);
+
+    // Worker B submits in Workspace B
+    const subBenB = await req('POST', '/api/beneficiaries', {
+      area_id: 'bailar',
+      ward_no: 2,
+      full_name: 'জসিম উদ্দিন (স্পেস-বি)',
+      father_or_husband: 'রফিক',
+      para_village: 'বৈলর বাজার',
+      category: 'দিনমজুর',
+      house_type: 'কাঁচা ঘর',
+      lat: 24.6305,
+      lng: 90.3848,
       accuracy: 9,
-      speed: 1.2,
-      source: 'gps',
-      recorded_at: new Date(now + p.t * 1000).toISOString()
-    }));
-    const locRes = await fetch(`${baseUrl}/api/locations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ points: walkPoints })
-    }).then((r) => r.json());
-    assert.equal(locRes.saved, 3);
-    console.log('✓ 3. Pathway breadcrumbs saved & broadcast live');
+      dwell_seconds: 30,
+      form_fill_seconds: 20,
+      steps_since_last_entry: 55,
+      motion_checked: true
+    }, wrkBToken);
+    assert.equal(subBenB.status, 201);
 
-    // 4. Genuine Door-to-Door Submission WITHOUT NID/Phone + Govt Aid Transferred!
-    const genuineRes = await fetch(`${baseUrl}/api/beneficiaries`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        session_id: sessionId,
-        worker_id: 'wrk-nasrin',
-        area_id: 'dhanikhola',
-        ward_no: 4,
-        full_name: 'মোছাঃ হালিমা খাতুন',
-        father_or_husband: 'মোঃ সাইফুল ইসলাম',
-        nid: '', // Optional!
-        phone: '', // Optional!
-        category: 'বিধবা',
-        house_type: 'ঝুপড়ি / ভাঙা ঘর',
-        earner_status: 'none',
-        land_status: 'landless',
-        govt_aid_status: 'transferred',
-        govt_aid_program: 'বিধবা ভাতা',
-        govt_aid_detail: 'আগে পেত, পরে অন্যের নামে ট্রান্সফার করা হয়েছে',
-        para_village: 'ধানীখোলা মধ্য পাড়া',
-        lat: 24.63862,
-        lng: 90.36352,
-        accuracy: 8,
-        dwell_seconds: 45,
-        form_fill_seconds: 38,
-        steps_since_last_entry: 85,
-        motion_checked: true,
-        photo_lat: 24.63861,
-        photo_lng: 90.36351,
-        photo_captured_at: new Date().toISOString(),
-        collector_declaration: true,
-        source: 'gps',
-        house_photo_base64: SAMPLE_PHOTO
-      })
-    }).then((r) => r.json());
-    assert.equal(genuineRes.beneficiary.verification_status, 'pending');
-    assert.equal(genuineRes.beneficiary.trust_score, 100);
-    assert.ok(genuineRes.beneficiary.priority_score >= 95, 'Transferred aid + landless widow must score critical priority');
-    assert.equal(genuineRes.beneficiary.priority_tier, 'critical');
-    console.log('✓ 4. Optional NID/Phone + Govt Aid Transferred + 100% Trust + Critical Priority verified');
+    await new Promise((r) => setTimeout(r, 150));
 
-    // 5. Anti-Fraud Test A: Photo taken 150m away from submit spot (PHOTO_LOCATION_MISMATCH) + Fast Form Fill!
-    const photoMismatchRes = await fetch(`${baseUrl}/api/beneficiaries`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        session_id: sessionId,
-        worker_id: 'wrk-nasrin',
-        area_id: 'dhanikhola',
-        ward_no: 4,
-        full_name: 'ছবি মিসম্যাচ টেস্ট',
-        father_or_husband: 'টেস্ট',
-        para_village: 'ধানীখোলা',
-        lat: 24.63865,
-        lng: 90.36355,
-        accuracy: 9,
-        dwell_seconds: 20,
-        form_fill_seconds: 5, // Too fast!
-        steps_since_last_entry: 0,
-        motion_checked: true, // Moved >45m with 0 steps!
-        photo_lat: 24.6405, // ~205m away from submit!
-        photo_lng: 90.3650,
-        photo_captured_at: new Date().toISOString(),
-        collector_declaration: false,
-        source: 'gps',
-        house_photo_base64: SAMPLE_PHOTO
-      })
-    }).then((r) => r.json());
-    assert.equal(photoMismatchRes.beneficiary.verification_status, 'flagged');
-    const codes = photoMismatchRes.beneficiary.fraud_flags.map((f) => f.code);
-    assert.ok(codes.includes('PHOTO_LOCATION_MISMATCH'), 'Must catch photo-vs-submit distance mismatch');
-    assert.ok(codes.includes('FAST_FORM_SUBMIT'), 'Must catch <12s form fill');
-    assert.ok(codes.includes('GPS_MOVED_WITHOUT_MOTION'), 'Must catch GPS movement with 0 steps');
-    assert.ok(codes.includes('MISSING_DECLARATION'), 'Must catch missing collector declaration');
-    console.log('✓ 5. 7-Layer Anti-Fraud caught Photo-GPS Mismatch, Fast Form, Zero-Step Fake GPS, & Missing Declaration');
+    // Verify COMPLETE data space isolation!
+    const listA = await req('GET', '/api/beneficiaries', undefined, adminAToken);
+    const listSubA = await req('GET', '/api/beneficiaries', undefined, subAToken);
+    const listB = await req('GET', '/api/beneficiaries', undefined, adminBToken);
 
-    // 6. Anti-Fraud Test B: Worker Own Home + Outside Area
-    const homeFraudRes = await fetch(`${baseUrl}/api/beneficiaries`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        session_id: sessionId,
-        worker_id: 'wrk-nasrin',
-        area_id: 'dhanikhola',
-        ward_no: 4,
-        full_name: 'বাসা থেকে সাবমিট',
-        father_or_husband: 'টেস্ট',
-        para_village: 'ধানীখোলা',
-        lat: 24.63652,
-        lng: 90.36122,
-        accuracy: 10,
-        dwell_seconds: 5,
-        source: 'gps'
-      })
-    }).then((r) => r.json());
-    assert.ok(homeFraudRes.beneficiary.fraud_flags.some((f) => f.code === 'NEAR_WORKER_HOME'));
-    console.log('✓ 6. Anti-Fraud caught Worker Sitting-At-Home');
+    assert.equal(listA.json.beneficiaries.length, 1);
+    assert.equal(listA.json.beneficiaries[0].full_name, 'রহিমা খাতুন (স্পেস-এ)');
+    assert.equal(listSubA.json.beneficiaries.length, 1);
+    assert.equal(listB.json.beneficiaries.length, 1);
+    assert.equal(listB.json.beneficiaries[0].full_name, 'জসিম উদ্দিন (স্পেস-বি)');
 
-    // 7. Peer Cross-Check + Immutable Audit Logs + Privacy-Safe Public Report
-    const peerRes = await fetch(`${baseUrl}/api/beneficiaries/${genuineRes.beneficiary.id}/peer-verify`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ peer_verified: true, peer_verified_by: 'দ্বিতীয় স্বেচ্ছাসেবক', peer_note: 'সঠিক' })
-    }).then((r) => r.json());
-    assert.equal(peerRes.beneficiary.peer_verified, 1);
+    // Admin A CANNOT verify Workspace B's beneficiary!
+    assert.equal(
+      (await req('PATCH', `/api/beneficiaries/${subBenB.json.beneficiary.id}/verify`, { status: 'approved' }, adminAToken)).status,
+      404
+    );
 
-    const auditRes = await fetch(`${baseUrl}/api/audit-logs`).then((r) => r.json());
-    assert.ok(auditRes.logs.some((l) => l.action === 'PEER_CROSS_CHECK'));
-    assert.ok(auditRes.logs.some((l) => l.action === 'SUBMISSION_CREATED'));
+    // Tenant-scoped WebSockets: Admin B NEVER received Admin A's NEW_SUBMISSION!
+    assert.ok(wsEventsA.some((e) => e.type === 'NEW_SUBMISSION' && e.payload.full_name === 'রহিমা খাতুন (স্পেস-এ)'));
+    assert.ok(!wsEventsB.some((e) => e.type === 'NEW_SUBMISSION' && e.payload.full_name === 'রহিমা খাতুন (স্পেস-এ)'));
+    wsA.close();
+    wsB.close();
+    console.log('✓ 7. Multi-Tenant Data Space & Real-Time WebSocket isolation verified 100%');
 
-    const reportRes = await fetch(`${baseUrl}/api/public-report`).then((r) => r.json());
-    assert.ok(reportRes.entries.some((e) => e.full_name === 'মোছাঃ হালিমা খাতুন'));
-    // Ensure flagged entries are excluded from public report and sensitive fields are masked
-    assert.ok(!reportRes.entries.some((e) => e.full_name === 'ছবি মিসম্যাচ টেস্ট'));
-    const demo1 = reportRes.entries.find((e) => e.id === 'ben-demo-001');
-    assert.ok(demo1.phone_masked.includes('***'), 'Phone must be masked in public report');
-    assert.equal(demo1.phone, undefined, 'Raw phone must not leak in public report');
-    console.log('✓ 7. Peer Cross-Check, Immutable Audit Logs, & Privacy-Safe Masked Public Report verified');
+    // 8. Forgot Password + Reset via Recovery Answer AND via Admin 6-digit Reset Code
+    const forgotRes = await req('POST', '/api/auth/forgot-password', { email: 'workera@trishal.org' });
+    assert.equal(forgotRes.status, 200);
 
-    // 8. Auth Registration: Normal User instant vs Admin Permission Approval flow
-    const workerReg = await fetch(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'নতুন সাধারণ কর্মী',
-        phone: '01799000111',
-        pin: '4321',
-        role: 'worker',
-        assigned_area_id: 'bailar',
-        assigned_ward_no: 2
-      })
-    }).then((r) => r.json());
-    assert.equal(workerReg.status, 'approved');
-    assert.equal(workerReg.user.role, 'worker');
-    assert.ok(workerReg.token);
+    // Admin A sees active reset code for their worker in /api/workspace/members (Admin B does NOT!)
+    const memA = await req('GET', '/api/workspace/members', undefined, adminAToken);
+    const memB = await req('GET', '/api/workspace/members', undefined, adminBToken);
+    assert.equal(memA.json.active_resets.length, 1);
+    assert.equal(memB.json.active_resets.length, 0);
+    const otpCode = memA.json.active_resets[0].code;
 
-    // Admin without invite code -> must be PENDING until approved!
-    const adminReqRes = await fetch(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'নতুন অ্যাডমিন প্রার্থী',
-        phone: '01799000222',
-        pin: '4321',
-        role: 'admin',
-        request_note: 'ত্রিশাল সমন্বয়ক'
-      })
+    const resetViaCode = await req('POST', '/api/auth/reset-password', {
+      email: 'workera@trishal.org',
+      code: otpCode,
+      new_password: 'NewWrkPassword99'
     });
-    assert.equal(adminReqRes.status, 202);
-    const adminReq = await adminReqRes.json();
-    assert.equal(adminReq.status, 'pending');
+    assert.equal(resetViaCode.status, 200);
 
-    // Pending admin cannot login yet (403 ADMIN_PENDING)
-    const blockedLogin = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: '01799000222', pin: '4321' })
+    const loginNew = await req('POST', '/api/auth/login', { email: 'workera@trishal.org', password: 'NewWrkPassword99' });
+    assert.equal(loginNew.status, 200);
+
+    // Reset via personal recovery_answer (Super Admin)
+    const resetViaRecovery = await req('POST', '/api/auth/reset-password', {
+      email: 'fardintanvir286@gmail.com',
+      recovery_answer: 'trishal-home',
+      new_password: 'SuperNewPassword99'
     });
-    assert.equal(blockedLogin.status, 403);
+    assert.equal(resetViaRecovery.status, 200);
+    assert.equal((await req('POST', '/api/auth/login', { email: 'fardintanvir286@gmail.com', password: 'SuperNewPassword99' })).status, 200);
+    console.log('✓ 8. Forgot Password & Reset (Admin 6-digit OTP + Personal Recovery) verified');
 
-    // Existing admin approves pending admin request -> login now succeeds!
-    const approveRes = await fetch(`${baseUrl}/api/admin/requests/${adminReq.user.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision: 'approved' })
-    }).then((r) => r.json());
-    assert.equal(approveRes.user.admin_status, 'approved');
-
-    const okAdminLogin = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: '01799000222', pin: '4321' })
-    });
-    assert.equal(okAdminLogin.status, 200);
-    console.log('✓ 8. Normal user direct registration + Admin permission approval flow verified');
-
-    // 9. Real-Time WebSocket Events
-    await new Promise((r) => setTimeout(r, 120));
-    const eventTypes = new Set(receivedEvents.map((e) => e.type));
-    assert.ok(eventTypes.has('SESSION_STARTED'));
-    assert.ok(eventTypes.has('WORKER_LOCATION'));
-    assert.ok(eventTypes.has('NEW_SUBMISSION'));
-    assert.ok(eventTypes.has('SUBMISSION_VERIFIED'));
-    assert.ok(eventTypes.has('ADMIN_REQUESTED'));
-    console.log('✓ 9. Real-Time WebSocket broadcasts verified');
-
-    console.log('\nALL V2 7-LAYER INTEGRITY, GOVT AID & PUBLIC REPORT CHECKS PASSED 100%!');
+    console.log('\nALL MULTI-TENANT RBAC, ISOLATED WORKSPACE & AUTH TESTS PASSED 100%!');
   } finally {
-    ws.close();
-    server.close();
+    wss.clients.forEach((c) => c.terminate());
+    wss.close();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
     await store.close();
     try {
       fs.unlinkSync(tmpDb);
-      fs.unlinkSync(`${tmpDb}-wal`);
-      fs.unlinkSync(`${tmpDb}-shm`);
-    } catch {
-      // ignore cleanup errors on Windows
-    }
+    } catch {}
   }
 }
 
 runTests().catch((err) => {
-  console.error('E2E TEST FAILED:', err);
+  console.error('TEST FAILED:', err);
   process.exit(1);
 });

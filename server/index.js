@@ -7,12 +7,26 @@ import cors from 'cors';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import { computePriorityScore, evaluateSubmissionTrust, haversineMeters } from './anti-fraud.js';
+import {
+  hashSecret,
+  isSuperAdminEmail,
+  isValidEmail,
+  MASTER_WORKSPACE_ID,
+  normalizeEmail,
+  resolveUserAccess,
+  signAuthToken,
+  SUPER_ADMIN_EMAIL,
+  syncWorkerShadow,
+  verifyAuthToken,
+  verifySecret
+} from './auth.js';
 import { UPLOADS_DIR } from './db.js';
 import { createStore } from './store.js';
 import { TRISHAL_AREAS, TRISHAL_CENTER } from './trishal-data.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.join(__dirname, '..');
 
 function maskSensitive(str) {
   if (!str || String(str).trim().length < 4) return 'দেওয়া হয়নি';
@@ -36,6 +50,31 @@ function asyncHandler(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
 
+async function sendResetEmailIfConfigured(toEmail, code) {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) return false;
+  try {
+    const from = process.env.EMAIL_FROM || 'Trishal Survey <onboarding@resend.dev>';
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from,
+        to: [toEmail],
+        subject: 'পাসওয়ার্ড রিসেট কোড — ত্রিশাল সহায়তা জরিপ',
+        text: `আপনার পাসওয়ার্ড রিসেট কোড: ${code}\nএই কোডটি ১৫ মিনিট পর্যন্ত কার্যকর থাকবে।`
+      }),
+      signal: AbortSignal.timeout(8000)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function createAppServer({ dbPath, databaseUrl = process.env.DATABASE_URL, port = 4500 } = {}) {
   const store = await createStore({ dbPath, databaseUrl });
   const app = express();
@@ -46,32 +85,55 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
   app.use(express.json({ limit: '15mb' }));
   app.use('/uploads', express.static(UPLOADS_DIR));
 
+  // Authenticated tenant-isolated WebSocket connections
   const clients = new Set();
-  wss.on('connection', (ws) => {
+  wss.on('connection', async (ws, req) => {
+    try {
+      const parsedUrl = new URL(req.url || '/ws', 'http://localhost');
+      const token = parsedUrl.searchParams.get('token') || '';
+      const wsOverride = parsedUrl.searchParams.get('workspace_id') || '';
+      const claims = verifyAuthToken(token);
+      if (claims?.uid) {
+        const user = await store.get('SELECT * FROM users WHERE id = ? AND is_active = 1', claims.uid);
+        if (user) {
+          const access = await resolveUserAccess(store, user);
+          ws._role = access.role;
+          ws._workspaceId =
+            access.role === 'super_admin' && wsOverride ? wsOverride : access.workspace_id || '';
+          ws._userId = access.id;
+        }
+      }
+    } catch {
+      // unauthenticated ws will not receive tenant events
+    }
     clients.add(ws);
     ws.send(JSON.stringify({ type: 'CONNECTED', timestamp: new Date().toISOString() }));
     ws.on('close', () => clients.delete(ws));
     ws.on('error', () => clients.delete(ws));
   });
 
-  function broadcast(type, payload) {
-    const msg = JSON.stringify({ type, payload, timestamp: new Date().toISOString() });
+  function broadcast(type, payload, workspaceId = null) {
+    const msg = JSON.stringify({ type, payload, workspace_id: workspaceId, timestamp: new Date().toISOString() });
     for (const client of clients) {
-      if (client.readyState === 1) {
+      if (client.readyState !== 1) continue;
+      if (!workspaceId) {
+        client.send(msg);
+      } else if (client._workspaceId === workspaceId || client._role === 'super_admin') {
         client.send(msg);
       }
     }
   }
 
-  async function logAudit(action, actorName, targetId, summaryBn, meta = {}) {
+  async function logAudit(action, actorName, targetId, summaryBn, meta = {}, workspaceId = MASTER_WORKSPACE_ID) {
     await store.run(
-      `INSERT INTO audit_logs (action, actor_name, target_id, summary_bn, meta_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO audit_logs (action, actor_name, target_id, summary_bn, meta_json, workspace_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       action,
       actorName,
       targetId || '',
       summaryBn,
       JSON.stringify(meta),
+      workspaceId || MASTER_WORKSPACE_ID,
       new Date().toISOString()
     );
   }
@@ -87,7 +149,6 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     const filename = `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
     const buffer = Buffer.from(match[2], 'base64');
 
-    // Upload to Supabase Storage if configured (persists across Render restarts!)
     const sbUrl = process.env.SUPABASE_URL;
     const sbKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
     if (sbUrl && sbKey) {
@@ -116,7 +177,74 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     return `/uploads/${filename}`;
   }
 
-  // --- KEEP-ALIVE PING & HEALTH (for 10-minute Render wake-up & health checks) ---
+  // --- AUTH MIDDLEWARE ---
+  function extractToken(req) {
+    const authHeader = String(req.headers.authorization || '');
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    if (req.query?.token) return String(req.query.token).trim();
+    return '';
+  }
+
+  const optionalAuth = asyncHandler(async (req, _res, next) => {
+    const token = extractToken(req);
+    if (!token) return next();
+    const claims = verifyAuthToken(token);
+    if (!claims?.uid) return next();
+    const user = await store.get('SELECT * FROM users WHERE id = ? AND is_active = 1', claims.uid);
+    if (!user) return next();
+    const access = await resolveUserAccess(store, user);
+    req.auth = access;
+    const requestedWs = String(req.headers['x-workspace-id'] || req.query.workspace_id || '').trim();
+    if (access.role === 'super_admin' && requestedWs) {
+      const wsExists = await store.get('SELECT id FROM workspaces WHERE id = ?', requestedWs);
+      req.workspaceId = wsExists ? wsExists.id : access.workspace_id;
+    } else {
+      req.workspaceId = access.workspace_id;
+    }
+    next();
+  });
+
+  const requireAuth = asyncHandler(async (req, res, next) => {
+    const token = extractToken(req);
+    if (!token) {
+      return res.status(401).json({ error: 'লগইন আবশ্যক। (Unauthorized)' });
+    }
+    const claims = verifyAuthToken(token);
+    if (!claims?.uid) {
+      return res.status(401).json({ error: 'সেশনের মেয়াদ শেষ হয়েছে। আবার লগইন করুন।' });
+    }
+    const user = await store.get('SELECT * FROM users WHERE id = ? AND is_active = 1', claims.uid);
+    if (!user) {
+      return res.status(401).json({ error: 'অ্যাকাউন্ট পাওয়া যায়নি বা নিষ্ক্রিয়।' });
+    }
+    const access = await resolveUserAccess(store, user);
+    req.auth = access;
+    const requestedWs = String(req.headers['x-workspace-id'] || req.query.workspace_id || '').trim();
+    if (access.role === 'super_admin' && requestedWs) {
+      const wsExists = await store.get('SELECT id FROM workspaces WHERE id = ?', requestedWs);
+      req.workspaceId = wsExists ? wsExists.id : access.workspace_id;
+    } else {
+      req.workspaceId = access.workspace_id;
+    }
+    next();
+  });
+
+  function requireRole(...allowedRoles) {
+    return (req, res, next) => {
+      if (!req.auth) return res.status(401).json({ error: 'লগইন আবশ্যক।' });
+      if (!allowedRoles.includes(req.auth.role)) {
+        return res.status(403).json({ error: 'এই অংশে আপনার প্রবেশাধিকার নেই। (Forbidden)' });
+      }
+      if (!req.workspaceId && req.auth.role !== 'unassigned') {
+        return res.status(403).json({ error: 'কোনো ওয়ার্কস্পেস নির্ধারিত নেই।' });
+      }
+      next();
+    };
+  }
+
+  // --- KEEP-ALIVE PING & HEALTH ---
   app.get('/api/ping', asyncHandler(async (_req, res) => {
     await store.get('SELECT 1 as ok');
     res.json({
@@ -129,7 +257,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     });
   }));
 
-  // --- AUTO LIVE APP UPDATE VERSION CHECK (GitHub Releases + Cache) ---
+  // --- AUTO LIVE APP UPDATE VERSION CHECK ---
   let cachedVersionInfo = null;
   let cachedVersionAt = 0;
 
@@ -140,7 +268,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     }
 
     const repo = process.env.GITHUB_REPO || 'al-fardin/trishal-relief-tracker';
-    let pubspecVersion = '1.3.0';
+    let pubspecVersion = '1.4.0';
     try {
       const pubspecPath = path.join(ROOT_DIR, 'flutter_app', 'pubspec.yaml');
       if (fs.existsSync(pubspecPath)) {
@@ -187,7 +315,6 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
         return res.json(cachedVersionInfo);
       }
 
-      // Rate-limit-free fallback: follow GitHub /releases/latest redirect to read exact tag
       const redir = await fetch(`https://github.com/${repo}/releases/latest`, {
         method: 'HEAD',
         redirect: 'manual',
@@ -217,17 +344,556 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     });
   });
 
-  // --- AREAS ---
-  app.get('/api/areas', asyncHandler(async (_req, res) => {
-    const rows = await store.all(`
-      SELECT a.*,
-        (SELECT COUNT(*) FROM beneficiaries b WHERE b.area_id = a.id) as total_beneficiaries,
-        (SELECT COUNT(*) FROM beneficiaries b WHERE b.area_id = a.id AND b.verification_status = 'approved') as approved_count,
-        (SELECT COUNT(*) FROM beneficiaries b WHERE b.area_id = a.id AND b.verification_status = 'flagged') as flagged_count,
-        (SELECT COUNT(*) FROM workers w WHERE w.assigned_area_id = a.id AND w.role = 'worker') as workers_count
-      FROM areas a
-      ORDER BY CASE WHEN a.type = 'pourashava' THEN 0 ELSE 1 END, a.name_en ASC
+  // =====================================================================
+  // EMAIL + PASSWORD AUTHENTICATION (Sign In, Create Account, Forgot/Reset)
+  // =====================================================================
+
+  app.post('/api/auth/register', asyncHandler(async (req, res) => {
+    const { name, email, password, phone = '', recovery_answer = '' } = req.body || {};
+    const cleanName = String(name || '').trim();
+    const cleanEmail = normalizeEmail(email);
+    const cleanPassword = String(password || '');
+    const cleanRecovery = String(recovery_answer || '').trim().toLowerCase();
+
+    if (!cleanName || cleanName.length < 2) {
+      return res.status(400).json({ error: 'আপনার পূর্ণ নাম দিন।' });
+    }
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({ error: 'সঠিক ইমেইল ঠিকানা দিন।' });
+    }
+    if (cleanPassword.length < 6) {
+      return res.status(400).json({ error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+    }
+
+    const exists = await store.get('SELECT id FROM users WHERE LOWER(email) = ?', cleanEmail);
+    if (exists) {
+      return res.status(409).json({ error: 'এই ইমেইলে ইতিমধ্যেই অ্যাকাউন্ট তৈরি আছে। লগইন করুন।' });
+    }
+
+    const id = `usr-${crypto.randomBytes(6).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    const passwordHash = hashSecret(cleanPassword);
+    const recoveryHash = cleanRecovery.length >= 2 ? hashSecret(cleanRecovery) : '';
+
+    await store.run(
+      `INSERT INTO users (id, name, email, password_hash, recovery_hash, phone, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+      id,
+      cleanName,
+      cleanEmail,
+      passwordHash,
+      recoveryHash,
+      String(phone || '').trim(),
+      nowIso
+    );
+
+    const createdUser = await store.get('SELECT * FROM users WHERE id = ?', id);
+    const access = await resolveUserAccess(store, createdUser);
+    const token = signAuthToken({ uid: id, email: cleanEmail });
+
+    await logAudit(
+      'ACCOUNT_CREATED',
+      cleanName,
+      id,
+      `${cleanName} (${cleanEmail}) অ্যাকাউন্ট তৈরি করেছেন (${access.role}).`,
+      { role: access.role },
+      access.workspace_id || MASTER_WORKSPACE_ID
+    );
+
+    if (access.workspace_id) {
+      broadcast('WORKSPACE_UPDATED', { email: cleanEmail, role: access.role }, access.workspace_id);
+    }
+
+    res.status(201).json({
+      token,
+      user: access,
+      activeSession: null
+    });
+  }));
+
+  app.post('/api/auth/login', asyncHandler(async (req, res) => {
+    const { email, password } = req.body || {};
+    const cleanEmail = normalizeEmail(email);
+    const cleanPassword = String(password || '');
+
+    if (!isValidEmail(cleanEmail) || !cleanPassword) {
+      return res.status(400).json({ error: 'সঠিক ইমেইল এবং পাসওয়ার্ড দিন।' });
+    }
+
+    const user = await store.get('SELECT * FROM users WHERE LOWER(email) = ?', cleanEmail);
+    if (!user || !verifySecret(cleanPassword, user.password_hash)) {
+      return res.status(401).json({ error: 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });
+    }
+    if (Number(user.is_active) === 0) {
+      return res.status(403).json({ error: 'এই অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে।' });
+    }
+
+    const access = await resolveUserAccess(store, user);
+    const token = signAuthToken({ uid: user.id, email: cleanEmail });
+
+    let activeSession = null;
+    if (access.workspace_id) {
+      activeSession = await store.get(
+        `SELECT * FROM field_sessions WHERE worker_id = ? AND workspace_id = ? AND status = 'active' ORDER BY started_at DESC LIMIT 1`,
+        user.id,
+        access.workspace_id
+      );
+    }
+
+    res.json({
+      token,
+      user: access,
+      activeSession: activeSession || null
+    });
+  }));
+
+  app.get('/api/auth/me', requireAuth, asyncHandler(async (req, res) => {
+    let activeSession = null;
+    if (req.workspaceId) {
+      activeSession = await store.get(
+        `SELECT * FROM field_sessions WHERE worker_id = ? AND workspace_id = ? AND status = 'active' ORDER BY started_at DESC LIMIT 1`,
+        req.auth.id,
+        req.workspaceId
+      );
+    }
+    res.json({
+      user: req.auth,
+      active_workspace_id: req.workspaceId,
+      activeSession: activeSession || null
+    });
+  }));
+
+  app.post('/api/auth/forgot-password', asyncHandler(async (req, res) => {
+    const cleanEmail = normalizeEmail(req.body?.email);
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({ error: 'সঠিক ইমেইল ঠিকানা দিন।' });
+    }
+
+    const user = await store.get('SELECT id, email, recovery_hash FROM users WHERE LOWER(email) = ?', cleanEmail);
+    if (!user) {
+      return res.status(404).json({ error: 'এই ইমেইলে কোনো অ্যাকাউন্ট পাওয়া যায়নি।' });
+    }
+
+    // Expire previous unused reset codes for this email
+    await store.run('UPDATE password_resets SET used = 1 WHERE LOWER(email) = ? AND used = 0', cleanEmail);
+
+    const code = String(crypto.randomInt(100000, 999999));
+    const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+    await store.run(
+      `INSERT INTO password_resets (id, email, code, expires_at, used, created_at)
+       VALUES (?, ?, ?, ?, 0, ?)`,
+      `rst-${crypto.randomBytes(4).toString('hex')}`,
+      cleanEmail,
+      code,
+      expiresAt,
+      new Date().toISOString()
+    );
+
+    const emailSent = await sendResetEmailIfConfigured(cleanEmail, code);
+    const hasRecovery = Boolean(user.recovery_hash);
+
+    res.json({
+      ok: true,
+      email_sent: emailSent,
+      has_recovery: hasRecovery,
+      message_bn: emailSent
+        ? 'আপনার ইমেইলে ৬ ডিজিটের রিসেট কোড পাঠানো হয়েছে।'
+        : hasRecovery
+        ? 'রিসেট অনুরোধ তৈরি হয়েছে। আপনার রিকভারি কোড অথবা অ্যাডমিনের কাছ থেকে ৬ ডিজিটের রিসেট কোড নিয়ে নতুন পাসওয়ার্ড দিন।'
+        : 'রিসেট অনুরোধ তৈরি হয়েছে। আপনার অ্যাডমিন বা সুপার অ্যাডমিনের প্যানেল থেকে ৬ ডিজিটের রিসেট কোড সংগ্রহ করে নতুন পাসওয়ার্ড সেট করুন।',
+      message_en: emailSent
+        ? 'A 6-digit reset code has been sent to your email.'
+        : hasRecovery
+        ? 'Reset requested. Enter your personal recovery code or the 6-digit code from your Admin.'
+        : 'Reset requested. Ask your Admin or Super Admin for your 6-digit reset code.'
+    });
+  }));
+
+  app.post('/api/auth/reset-password', asyncHandler(async (req, res) => {
+    const cleanEmail = normalizeEmail(req.body?.email);
+    const code = String(req.body?.code || '').trim();
+    const recoveryAnswer = String(req.body?.recovery_answer || '').trim().toLowerCase();
+    const newPassword = String(req.body?.new_password || '');
+
+    if (!isValidEmail(cleanEmail) || newPassword.length < 6) {
+      return res.status(400).json({ error: 'সঠিক ইমেইল এবং কমপক্ষে ৬ অক্ষরের নতুন পাসওয়ার্ড দিন।' });
+    }
+
+    const user = await store.get('SELECT * FROM users WHERE LOWER(email) = ?', cleanEmail);
+    if (!user) {
+      return res.status(404).json({ error: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+    }
+
+    let verified = false;
+    let usedResetId = null;
+
+    if (recoveryAnswer && user.recovery_hash && verifySecret(recoveryAnswer, user.recovery_hash)) {
+      verified = true;
+    } else if (code) {
+      const resetRow = await store.get(
+        `SELECT * FROM password_resets WHERE LOWER(email) = ? AND code = ? AND used = 0 ORDER BY created_at DESC LIMIT 1`,
+        cleanEmail,
+        code
+      );
+      if (resetRow && new Date(resetRow.expires_at).getTime() > Date.now()) {
+        verified = true;
+        usedResetId = resetRow.id;
+      }
+    }
+
+    if (!verified) {
+      return res.status(400).json({ error: 'রিসেট কোড অথবা রিকভারি উত্তর সঠিক নয় বা মেয়াদ শেষ হয়েছে।' });
+    }
+
+    await store.run('UPDATE users SET password_hash = ? WHERE id = ?', hashSecret(newPassword), user.id);
+    if (usedResetId) {
+      await store.run('UPDATE password_resets SET used = 1 WHERE id = ?', usedResetId);
+    }
+
+    res.json({
+      ok: true,
+      message_bn: 'পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে। এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।',
+      message_en: 'Password updated successfully. You can sign in now.'
+    });
+  }));
+
+  // =====================================================================
+  // SUPER ADMIN EXCLUSIVE ROUTES (fardintanvir286@gmail.com ONLY)
+  // =====================================================================
+
+  app.get('/api/super/overview', requireAuth, requireRole('super_admin'), asyncHandler(async (_req, res) => {
+    const workspaces = await store.all(`
+      SELECT w.*,
+        (SELECT COUNT(*) FROM email_grants g WHERE g.workspace_id = w.id AND g.is_active = 1 AND g.role = 'sub_admin') as sub_admins_count,
+        (SELECT COUNT(*) FROM email_grants g WHERE g.workspace_id = w.id AND g.is_active = 1 AND g.role = 'worker') as workers_count,
+        (SELECT COUNT(*) FROM beneficiaries b WHERE b.workspace_id = w.id) as beneficiaries_count,
+        (SELECT COUNT(*) FROM field_sessions s WHERE s.workspace_id = w.id AND s.status = 'active') as active_sessions_count
+      FROM workspaces w
+      ORDER BY CASE WHEN w.id = 'ws-master' THEN 0 ELSE 1 END, w.created_at DESC
     `);
+
+    const adminGrants = await store.all(`
+      SELECT g.*, w.name as workspace_name,
+             u.id as user_id, u.name as account_name, u.created_at as account_created_at
+      FROM email_grants g
+      JOIN workspaces w ON w.id = g.workspace_id
+      LEFT JOIN users u ON LOWER(u.email) = LOWER(g.email)
+      WHERE g.role = 'admin'
+      ORDER BY g.created_at DESC
+    `);
+
+    const nowIso = new Date().toISOString();
+    const activeResets = await store.all(
+      `SELECT id, email, code, expires_at, created_at FROM password_resets WHERE used = 0 AND expires_at > ? ORDER BY created_at DESC LIMIT 20`,
+      nowIso
+    );
+
+    res.json({
+      super_admin_email: SUPER_ADMIN_EMAIL,
+      workspaces: workspaces.map((w) => ({
+        ...w,
+        sub_admins_count: Number(w.sub_admins_count || 0),
+        workers_count: Number(w.workers_count || 0),
+        beneficiaries_count: Number(w.beneficiaries_count || 0),
+        active_sessions_count: Number(w.active_sessions_count || 0)
+      })),
+      admin_grants: adminGrants,
+      active_resets: activeResets
+    });
+  }));
+
+  app.post('/api/super/admins', requireAuth, requireRole('super_admin'), asyncHandler(async (req, res) => {
+    const cleanEmail = normalizeEmail(req.body?.email);
+    const workspaceName = String(req.body?.workspace_name || '').trim();
+    const note = String(req.body?.note || '').trim();
+
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({ error: 'সঠিক অ্যাডমিন ইমেইল ঠিকানা দিন।' });
+    }
+    if (isSuperAdminEmail(cleanEmail)) {
+      return res.status(400).json({ error: 'মাস্টার সুপার অ্যাডমিন ইমেইল ইতিমধ্যেই সর্বোচ্চ ক্ষমতাসম্পন্ন।' });
+    }
+
+    const nowIso = new Date().toISOString();
+
+    // Reuse existing workspace if this owner already had one, otherwise create a brand-new isolated Data Space
+    let ws = await store.get('SELECT * FROM workspaces WHERE LOWER(owner_email) = ? AND id <> ?', cleanEmail, MASTER_WORKSPACE_ID);
+    const finalWsName = workspaceName || `${cleanEmail.split('@')[0]} — ওয়ার্কস্পেস`;
+
+    if (!ws) {
+      const wsId = `ws-${crypto.randomBytes(4).toString('hex')}`;
+      await store.run(
+        `INSERT INTO workspaces (id, name, owner_email, created_by_email, is_active, created_at)
+         VALUES (?, ?, ?, ?, 1, ?)`,
+        wsId,
+        finalWsName,
+        cleanEmail,
+        req.auth.email,
+        nowIso
+      );
+      ws = await store.get('SELECT * FROM workspaces WHERE id = ?', wsId);
+    } else {
+      await store.run(
+        `UPDATE workspaces SET name = ?, is_active = 1 WHERE id = ?`,
+        workspaceName || ws.name,
+        ws.id
+      );
+      ws = await store.get('SELECT * FROM workspaces WHERE id = ?', ws.id);
+    }
+
+    // Upsert email_grant -> immediately grants Admin access to this isolated workspace (whether account exists yet or not!)
+    const existingGrant = await store.get('SELECT * FROM email_grants WHERE LOWER(email) = ?', cleanEmail);
+    let grantId = existingGrant?.id || `gr-${crypto.randomBytes(5).toString('hex')}`;
+
+    if (existingGrant) {
+      await store.run(
+        `UPDATE email_grants
+         SET role = 'admin', workspace_id = ?, granted_by_email = ?, note = ?, is_active = 1
+         WHERE id = ?`,
+        ws.id,
+        req.auth.email,
+        note,
+        grantId
+      );
+    } else {
+      await store.run(
+        `INSERT INTO email_grants (id, email, role, workspace_id, assigned_area_id, assigned_ward_no, granted_by_email, note, is_active, created_at)
+         VALUES (?, ?, 'admin', ?, 'trishal-pourashava', 1, ?, ?, 1, ?)`,
+        grantId,
+        cleanEmail,
+        ws.id,
+        req.auth.email,
+        note,
+        nowIso
+      );
+    }
+
+    // If user already registered earlier, sync their workers shadow row immediately
+    const existingUser = await store.get('SELECT * FROM users WHERE LOWER(email) = ?', cleanEmail);
+    if (existingUser) {
+      const resolved = await resolveUserAccess(store, existingUser);
+      await syncWorkerShadow(store, existingUser, resolved);
+    }
+
+    const grant = await store.get('SELECT * FROM email_grants WHERE id = ?', grantId);
+    await logAudit(
+      'SUPER_GRANTED_ADMIN',
+      req.auth.name,
+      grantId,
+      `${cleanEmail}-কে আলাদা ওয়ার্কস্পেস "${ws.name}" সহ অ্যাডমিন এক্সেস দেওয়া হয়েছে।`,
+      { workspace_id: ws.id },
+      MASTER_WORKSPACE_ID
+    );
+
+    res.status(201).json({
+      workspace: ws,
+      grant,
+      account_exists: Boolean(existingUser)
+    });
+  }));
+
+  app.delete('/api/super/admins/:grantId', requireAuth, requireRole('super_admin'), asyncHandler(async (req, res) => {
+    const { grantId } = req.params;
+    const grant = await store.get('SELECT * FROM email_grants WHERE id = ? AND role = ?', grantId, 'admin');
+    if (!grant) return res.status(404).json({ error: 'অ্যাডমিন অনুমোদন পাওয়া যায়নি।' });
+
+    await store.run('UPDATE email_grants SET is_active = 0 WHERE id = ?', grantId);
+    await logAudit(
+      'SUPER_REVOKED_ADMIN',
+      req.auth.name,
+      grantId,
+      `${grant.email}-এর অ্যাডমিন এক্সেস বাতিল করা হয়েছে।`,
+      { workspace_id: grant.workspace_id },
+      MASTER_WORKSPACE_ID
+    );
+    res.json({ ok: true });
+  }));
+
+  // =====================================================================
+  // WORKSPACE ACCESS MANAGEMENT (Admin -> Sub-Admins & Workers; Sub-Admin -> Workers only)
+  // =====================================================================
+
+  app.get('/api/workspace/members', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
+    const wsId = req.workspaceId;
+    const workspace = await store.get('SELECT * FROM workspaces WHERE id = ?', wsId);
+    const canSeeSubAdmins = req.auth.role === 'super_admin' || req.auth.role === 'admin';
+
+    const subAdmins = canSeeSubAdmins
+      ? await store.all(
+          `SELECT g.*, u.id as user_id, u.name as account_name, u.phone as account_phone, u.created_at as account_created_at
+           FROM email_grants g
+           LEFT JOIN users u ON LOWER(u.email) = LOWER(g.email)
+           WHERE g.workspace_id = ? AND g.role = 'sub_admin' AND g.is_active = 1
+           ORDER BY g.created_at DESC`,
+          wsId
+        )
+      : [];
+
+    const workerGrants = await store.all(
+      `SELECT g.*, u.id as user_id, u.name as account_name, u.phone as account_phone,
+              u.last_lat, u.last_lng, u.last_seen_at,
+              a.name_bn as area_name_bn, a.name_en as area_name_en,
+              (SELECT COUNT(*) FROM beneficiaries b WHERE b.worker_id = u.id AND b.workspace_id = g.workspace_id) as total_submissions,
+              (SELECT COALESCE(SUM(total_distance_m), 0) FROM field_sessions s WHERE s.worker_id = u.id AND s.workspace_id = g.workspace_id) as total_walked_m
+       FROM email_grants g
+       LEFT JOIN users u ON LOWER(u.email) = LOWER(g.email)
+       LEFT JOIN areas a ON a.id = g.assigned_area_id
+       WHERE g.workspace_id = ? AND g.role = 'worker' AND g.is_active = 1
+       ORDER BY g.created_at DESC`,
+      wsId
+    );
+
+    const nowIso = new Date().toISOString();
+    const wsResets = await store.all(
+      `SELECT r.id, r.email, r.code, r.expires_at, r.created_at
+       FROM password_resets r
+       JOIN email_grants g ON LOWER(g.email) = LOWER(r.email) AND g.workspace_id = ? AND g.is_active = 1
+       WHERE r.used = 0 AND r.expires_at > ?
+       ORDER BY r.created_at DESC LIMIT 15`,
+      wsId,
+      nowIso
+    );
+
+    res.json({
+      workspace,
+      can_manage_sub_admins: canSeeSubAdmins,
+      sub_admins: subAdmins,
+      workers: workerGrants.map((w) => ({
+        ...w,
+        total_submissions: Number(w.total_submissions || 0),
+        total_walked_m: Number(w.total_walked_m || 0)
+      })),
+      active_resets: wsResets
+    });
+  }));
+
+  app.post('/api/workspace/members', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
+    const cleanEmail = normalizeEmail(req.body?.email);
+    const role = String(req.body?.role || 'worker').trim();
+    const assignedAreaId = String(req.body?.assigned_area_id || 'trishal-pourashava').trim();
+    const assignedWardNo = Number(req.body?.assigned_ward_no || 1);
+    const note = String(req.body?.note || '').trim();
+
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({ error: 'সঠিক ইমেইল ঠিকানা দিন।' });
+    }
+    if (!['sub_admin', 'worker'].includes(role)) {
+      return res.status(403).json({ error: 'আপনি শুধুমাত্র সাব-অ্যাডমিন বা ফিল্ড কর্মী যুক্ত করতে পারবেন।' });
+    }
+    if (role === 'sub_admin' && req.auth.role === 'sub_admin') {
+      return res.status(403).json({ error: 'সাব-অ্যাডমিন নতুন সাব-অ্যাডমিন তৈরি করতে পারবে না।' });
+    }
+    if (isSuperAdminEmail(cleanEmail)) {
+      return res.status(403).json({ error: 'এই ইমেইল পরিবর্তন করা যাবে না।' });
+    }
+
+    const wsId = req.workspaceId;
+    const existing = await store.get('SELECT * FROM email_grants WHERE LOWER(email) = ?', cleanEmail);
+    if (existing && existing.is_active === 1 && existing.role === 'admin' && req.auth.role !== 'super_admin') {
+      return res.status(409).json({ error: 'এই ইমেইল ইতিমধ্যেই একটি আলাদা ওয়ার্কস্পেসের অ্যাডমিন।' });
+    }
+    if (existing && existing.is_active === 1 && existing.workspace_id !== wsId && req.auth.role !== 'super_admin') {
+      return res.status(409).json({ error: 'এই ইমেইল অন্য একটি ওয়ার্কস্পেসে নিযুক্ত আছে।' });
+    }
+
+    const grantId = existing?.id || `gr-${crypto.randomBytes(5).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+
+    if (existing) {
+      await store.run(
+        `UPDATE email_grants
+         SET role = ?, workspace_id = ?, assigned_area_id = ?, assigned_ward_no = ?, granted_by_email = ?, note = ?, is_active = 1
+         WHERE id = ?`,
+        role,
+        wsId,
+        assignedAreaId,
+        assignedWardNo,
+        req.auth.email,
+        note,
+        grantId
+      );
+    } else {
+      await store.run(
+        `INSERT INTO email_grants (id, email, role, workspace_id, assigned_area_id, assigned_ward_no, granted_by_email, note, is_active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+        grantId,
+        cleanEmail,
+        role,
+        wsId,
+        assignedAreaId,
+        assignedWardNo,
+        req.auth.email,
+        note,
+        nowIso
+      );
+    }
+
+    const existingUser = await store.get('SELECT * FROM users WHERE LOWER(email) = ?', cleanEmail);
+    if (existingUser) {
+      const resolved = await resolveUserAccess(store, existingUser);
+      await syncWorkerShadow(store, existingUser, resolved);
+    }
+
+    const grant = await store.get('SELECT * FROM email_grants WHERE id = ?', grantId);
+    await logAudit(
+      role === 'sub_admin' ? 'SUB_ADMIN_GRANTED' : 'WORKER_GRANTED',
+      req.auth.name,
+      grantId,
+      `${cleanEmail}-কে ${role === 'sub_admin' ? 'সাব-অ্যাডমিন' : 'ফিল্ড কর্মী'} এক্সেস দেওয়া হয়েছে।`,
+      { role },
+      wsId
+    );
+    broadcast('WORKSPACE_UPDATED', { grant }, wsId);
+
+    res.status(201).json({ grant, account_exists: Boolean(existingUser) });
+  }));
+
+  app.delete('/api/workspace/members/:grantId', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
+    const { grantId } = req.params;
+    const grant = await store.get(
+      'SELECT * FROM email_grants WHERE id = ? AND workspace_id = ?',
+      grantId,
+      req.workspaceId
+    );
+    if (!grant) return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+    if (grant.role === 'admin') {
+      return res.status(403).json({ error: 'অ্যাডমিন রিমুভ করার ক্ষমতা আপনার নেই।' });
+    }
+    if (grant.role === 'sub_admin' && req.auth.role === 'sub_admin') {
+      return res.status(403).json({ error: 'সাব-অ্যাডমিন অন্য সাব-অ্যাডমিন রিমুভ করতে পারবে না।' });
+    }
+
+    await store.run('UPDATE email_grants SET is_active = 0 WHERE id = ?', grantId);
+    await logAudit(
+      'MEMBER_REVOKED',
+      req.auth.name,
+      grantId,
+      `${grant.email}-এর (${grant.role}) এক্সেস বাতিল করা হয়েছে।`,
+      {},
+      req.workspaceId
+    );
+    broadcast('WORKSPACE_UPDATED', { revoked: grantId }, req.workspaceId);
+    res.json({ ok: true });
+  }));
+
+  // =====================================================================
+  // AREAS (Trishal 13 Areas — counts strictly scoped to active workspace)
+  // =====================================================================
+  app.get('/api/areas', optionalAuth, asyncHandler(async (req, res) => {
+    const wsId = req.workspaceId || MASTER_WORKSPACE_ID;
+    const rows = await store.all(
+      `SELECT a.*,
+        (SELECT COUNT(*) FROM beneficiaries b WHERE b.area_id = a.id AND b.workspace_id = ?) as total_beneficiaries,
+        (SELECT COUNT(*) FROM beneficiaries b WHERE b.area_id = a.id AND b.workspace_id = ? AND b.verification_status = 'approved') as approved_count,
+        (SELECT COUNT(*) FROM beneficiaries b WHERE b.area_id = a.id AND b.workspace_id = ? AND b.verification_status = 'flagged') as flagged_count,
+        (SELECT COUNT(*) FROM workers w WHERE w.assigned_area_id = a.id AND w.workspace_id = ? AND w.role = 'worker') as workers_count
+      FROM areas a
+      ORDER BY CASE WHEN a.type = 'pourashava' THEN 0 ELSE 1 END, a.name_en ASC`,
+      wsId,
+      wsId,
+      wsId,
+      wsId
+    );
 
     const sampleRoadsMap = new Map(TRISHAL_AREAS.map((a) => [a.id, a.sample_roads || []]));
     const enriched = rows.map((r) => ({
@@ -242,7 +908,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     res.json({ center: TRISHAL_CENTER, areas: enriched });
   }));
 
-  app.patch('/api/areas/:id', asyncHandler(async (req, res) => {
+  app.patch('/api/areas/:id', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
     const { id } = req.params;
     const numWards = Number(req.body?.wards);
     if (!Number.isInteger(numWards) || numWards < 1 || numWards > 30) {
@@ -257,223 +923,32 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     res.json({ area: updated });
   }));
 
-  const AUTH_SECRET = process.env.AUTH_SECRET || 'trishal-relief-auth-secret-2027';
-  const ADMIN_INVITE_CODE = process.env.ADMIN_INVITE_CODE || 'TRISHAL-ADMIN-2027';
-
-  function signToken(user) {
-    const payload = Buffer.from(JSON.stringify({ id: user.id, role: user.role, phone: user.phone })).toString('base64url');
-    const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
-    return `${payload}.${sig}`;
-  }
-
-  // --- AUTH: REGISTER (Normal Worker instant | Admin requires Invite Code or Existing Admin Approval) ---
-  app.post('/api/auth/register', asyncHandler(async (req, res) => {
-    const {
-      name,
-      phone,
-      pin,
-      role = 'worker',
-      assigned_area_id = 'trishal-pourashava',
-      assigned_ward_no = 1,
-      invite_code = '',
-      request_note = ''
-    } = req.body || {};
-
-    const cleanName = String(name || '').trim();
-    const cleanPhone = String(phone || '').trim();
-    const cleanPin = String(pin || '').trim();
-
-    if (!cleanName || !cleanPhone || cleanPin.length < 4) {
-      return res.status(400).json({ error: 'নাম, মোবাইল নম্বর এবং কমপক্ষে ৪ ডিজিটের পিন দিন।' });
-    }
-
-    const exists = await store.get('SELECT id FROM workers WHERE phone = ?', cleanPhone);
-    if (exists) {
-      return res.status(409).json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যেই অ্যাকাউন্ট রয়েছে। লগইন করুন।' });
-    }
-
-    const wantsAdmin = role === 'admin';
-    const hasValidInvite = wantsAdmin && String(invite_code || '').trim() === ADMIN_INVITE_CODE;
-    const finalRole = wantsAdmin ? 'admin' : 'worker';
-    const adminStatus = !wantsAdmin || hasValidInvite ? 'approved' : 'pending';
-    const isActive = adminStatus === 'approved' ? 1 : 0;
-    const id = `${wantsAdmin ? 'adm' : 'wrk'}-${crypto.randomBytes(4).toString('hex')}`;
-
-    await store.run(
-      `INSERT INTO workers (id, name, phone, pin, role, assigned_area_id, assigned_ward_no, admin_status, request_note, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      cleanName,
-      cleanPhone,
-      cleanPin,
-      finalRole,
-      assigned_area_id || 'trishal-pourashava',
-      Number(assigned_ward_no) || 1,
-      adminStatus,
-      String(request_note || '').trim(),
-      isActive
-    );
-
-    const created = await store.get(
-      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en,
-              a.center_lat as area_center_lat, a.center_lng as area_center_lng, a.radius_m as area_radius_m
-       FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id WHERE w.id = ?`,
-      id
-    );
-
-    if (adminStatus === 'pending') {
-      await logAudit('ADMIN_REQUESTED', cleanName, id, `${cleanName} (${cleanPhone}) অ্যাডমিন অ্যাকাউন্টের অনুমোদনের অনুরোধ করেছেন।`);
-      broadcast('ADMIN_REQUESTED', created);
-      return res.status(202).json({
-        status: 'pending',
-        message_bn: 'অ্যাডমিন অনুমোদনের অনুরোধ পাঠানো হয়েছে। বর্তমান অ্যাডমিন অনুমোদন করলে লগইন করতে পারবেন।',
-        message_en: 'Admin permission request sent. You can sign in once an existing admin approves.',
-        user: created
-      });
-    }
-
-    await logAudit(
-      wantsAdmin ? 'ADMIN_CREATED' : 'USER_REGISTERED',
-      cleanName,
-      id,
-      wantsAdmin
-        ? `${cleanName} ইনভাইট কোডের মাধ্যমে অ্যাডমিন অ্যাকাউন্ট তৈরি করেছেন।`
-        : `${cleanName} সাধারণ কর্মী হিসেবে নিবন্ধন করেছেন।`
-    );
-    broadcast(wantsAdmin ? 'ADMIN_REQUEST_UPDATED' : 'WORKER_CREATED', created);
-
-    res.status(201).json({
-      status: 'approved',
-      user: created,
-      activeSession: null,
-      token: signToken(created)
-    });
-  }));
-
-  // --- AUTH: LOGIN ---
-  app.post('/api/auth/login', asyncHandler(async (req, res) => {
-    const { phone, pin } = req.body || {};
-    if (!phone || !pin) {
-      return res.status(400).json({ error: 'মোবাইল নম্বর এবং পিন দিন।' });
-    }
-    const user = await store.get(
-      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en,
-              a.center_lat as area_center_lat, a.center_lng as area_center_lng, a.radius_m as area_radius_m
-       FROM workers w
-       LEFT JOIN areas a ON a.id = w.assigned_area_id
-       WHERE w.phone = ? AND w.pin = ?`,
-      String(phone).trim(),
-      String(pin).trim()
-    );
-
-    if (!user) {
-      return res.status(401).json({ error: 'ভুল মোবাইল নম্বর বা পিন!' });
-    }
-    if (user.role === 'admin' && user.admin_status === 'pending') {
-      return res.status(403).json({
-        code: 'ADMIN_PENDING',
-        error: 'আপনার অ্যাডমিন অ্যাকাউন্টটি এখনো অনুমোদনের অপেক্ষায় আছে।'
-      });
-    }
-    if (user.admin_status === 'rejected' || Number(user.is_active) === 0) {
-      return res.status(403).json({
-        code: 'ACCOUNT_DISABLED',
-        error: 'এই অ্যাকাউন্টটি অনুমোদিত নয় বা বন্ধ করা হয়েছে।'
-      });
-    }
-
-    const activeSession = await store.get(
-      `SELECT * FROM field_sessions WHERE worker_id = ? AND status = 'active' ORDER BY started_at DESC LIMIT 1`,
-      user.id
-    );
-
-    res.json({ user, activeSession: activeSession || null, token: signToken(user) });
-  }));
-
-  // --- ADMIN PERMISSION REQUESTS ---
-  app.get('/api/admin/requests', asyncHandler(async (_req, res) => {
-    const pending = await store.all(
-      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en
-       FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id
-       WHERE w.role = 'admin' AND w.admin_status = 'pending'
-       ORDER BY w.created_at DESC`
-    );
-    const admins = await store.all(
-      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en
-       FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id
-       WHERE w.role = 'admin' AND w.admin_status = 'approved'
-       ORDER BY w.created_at ASC`
-    );
-    res.json({ pending, admins });
-  }));
-
-  app.patch('/api/admin/requests/:id', asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { decision } = req.body || {};
-    if (!['approved', 'rejected'].includes(decision)) {
-      return res.status(400).json({ error: 'decision must be approved or rejected' });
-    }
-    const target = await store.get('SELECT * FROM workers WHERE id = ?', id);
-    if (!target) return res.status(404).json({ error: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
-
-    await store.run(
-      `UPDATE workers SET admin_status = ?, is_active = ? WHERE id = ?`,
-      decision,
-      decision === 'approved' ? 1 : 0,
-      id
-    );
-
-    const updated = await store.get(
-      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id WHERE w.id = ?`,
-      id
-    );
-    await logAudit(
-      decision === 'approved' ? 'ADMIN_APPROVED' : 'ADMIN_REJECTED',
-      'অ্যাডমিন',
-      id,
-      `"${target.name}" (${target.phone})-এর অ্যাডমিন পারমিশন ${decision === 'approved' ? 'অনুমোদন' : 'বাতিল'} করা হয়েছে।`
-    );
-    broadcast('ADMIN_REQUEST_UPDATED', updated);
-    res.json({ user: updated });
-  }));
-
-  app.patch('/api/admin/promote/:id', asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { role } = req.body || {};
-    if (!['admin', 'worker'].includes(role)) {
-      return res.status(400).json({ error: 'Invalid role' });
-    }
-    const target = await store.get('SELECT * FROM workers WHERE id = ?', id);
-    if (!target) return res.status(404).json({ error: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
-
-    await store.run(`UPDATE workers SET role = ?, admin_status = 'approved', is_active = 1 WHERE id = ?`, role, id);
-    const updated = await store.get(
-      `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id WHERE w.id = ?`,
-      id
-    );
-    await logAudit('ROLE_CHANGED', 'অ্যাডমিন', id, `"${target.name}"-এর রোল "${role}" করা হয়েছে।`);
-    broadcast('ADMIN_REQUEST_UPDATED', updated);
-    res.json({ user: updated });
-  }));
-
-  // --- WORKERS ---
-  app.get('/api/workers', asyncHandler(async (_req, res) => {
-    const rows = await store.all(`
-      SELECT w.*,
+  // =====================================================================
+  // WORKSPACE WORKERS LIST (Strictly tenant-isolated)
+  // =====================================================================
+  app.get('/api/workers', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
+    const wsId = req.workspaceId;
+    const rows = await store.all(
+      `SELECT w.*,
         a.name_bn as area_name_bn,
         a.name_en as area_name_en,
         a.center_lat as area_center_lat,
         a.center_lng as area_center_lng,
         a.radius_m as area_radius_m,
-        (SELECT id FROM field_sessions s WHERE s.worker_id = w.id AND s.status = 'active' ORDER BY s.started_at DESC LIMIT 1) as active_session_id,
-        (SELECT COUNT(*) FROM beneficiaries b WHERE b.worker_id = w.id) as total_submissions,
-        (SELECT COUNT(*) FROM beneficiaries b WHERE b.worker_id = w.id AND b.verification_status = 'flagged') as flagged_submissions,
-        (SELECT COALESCE(SUM(total_distance_m), 0) FROM field_sessions s WHERE s.worker_id = w.id) as total_walked_m
+        (SELECT id FROM field_sessions s WHERE s.worker_id = w.id AND s.workspace_id = ? AND s.status = 'active' ORDER BY s.started_at DESC LIMIT 1) as active_session_id,
+        (SELECT COUNT(*) FROM beneficiaries b WHERE b.worker_id = w.id AND b.workspace_id = ?) as total_submissions,
+        (SELECT COUNT(*) FROM beneficiaries b WHERE b.worker_id = w.id AND b.workspace_id = ? AND b.verification_status = 'flagged') as flagged_submissions,
+        (SELECT COALESCE(SUM(total_distance_m), 0) FROM field_sessions s WHERE s.worker_id = w.id AND s.workspace_id = ?) as total_walked_m
       FROM workers w
       LEFT JOIN areas a ON a.id = w.assigned_area_id
-      WHERE w.role = 'worker'
-      ORDER BY w.created_at DESC
-    `);
+      WHERE w.workspace_id = ? AND w.role = 'worker'
+      ORDER BY w.created_at DESC`,
+      wsId,
+      wsId,
+      wsId,
+      wsId,
+      wsId
+    );
     res.json({
       workers: rows.map((w) => ({
         ...w,
@@ -484,106 +959,37 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     });
   }));
 
-  app.post('/api/workers', asyncHandler(async (req, res) => {
-    const {
-      name,
-      phone,
-      pin = '1234',
-      assigned_area_id,
-      assigned_ward_no = 1,
-      home_lat = null,
-      home_lng = null,
-      home_label = ''
-    } = req.body || {};
+  // =====================================================================
+  // FIELD SESSIONS & REAL-TIME GPS TRACKING (Strictly tenant-isolated)
+  // =====================================================================
+  app.post('/api/sessions/start', requireAuth, requireRole('super_admin', 'admin', 'sub_admin', 'worker'), asyncHandler(async (req, res) => {
+    const { area_id, ward_no, lat, lng, accuracy = 12, source = 'gps' } = req.body || {};
+    const workerId = req.auth.id;
+    const wsId = req.workspaceId;
 
-    if (!name || !phone || !assigned_area_id) {
-      return res.status(400).json({ error: 'কর্মীর নাম, মোবাইল নম্বর এবং এলাকা আবশ্যক।' });
-    }
-
-    const id = `wrk-${crypto.randomBytes(4).toString('hex')}`;
-    try {
-      await store.run(
-        `INSERT INTO workers (id, name, phone, pin, role, assigned_area_id, assigned_ward_no, home_lat, home_lng, home_label)
-         VALUES (?, ?, ?, ?, 'worker', ?, ?, ?, ?, ?)`,
-        id,
-        String(name).trim(),
-        String(phone).trim(),
-        String(pin).trim(),
-        assigned_area_id,
-        Number(assigned_ward_no) || 1,
-        home_lat !== null && home_lat !== '' ? Number(home_lat) : null,
-        home_lng !== null && home_lng !== '' ? Number(home_lng) : null,
-        String(home_label || '').trim()
-      );
-      const created = await store.get(
-        `SELECT w.*, a.name_bn as area_name_bn, a.name_en as area_name_en FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id WHERE w.id = ?`,
-        id
-      );
-      await logAudit('WORKER_CREATED', 'অ্যাডমিন', id, `নতুন ফিল্ড কর্মী "${created.name}" যুক্ত করা হয়েছে।`);
-      broadcast('WORKER_CREATED', created);
-      res.status(201).json({ worker: created });
-    } catch (err) {
-      if (String(err.message).toLowerCase().includes('unique') || err.code === '23505') {
-        return res.status(409).json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যেই কর্মী নিবন্ধিত আছে।' });
-      }
-      throw err;
-    }
-  }));
-
-  app.patch('/api/workers/:id', asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { assigned_area_id, assigned_ward_no, home_lat, home_lng, home_label, is_active } = req.body || {};
-    const existing = await store.get('SELECT * FROM workers WHERE id = ?', id);
-    if (!existing) return res.status(404).json({ error: 'কর্মী পাওয়া যায়নি।' });
-
-    await store.run(
-      `UPDATE workers
-       SET assigned_area_id = COALESCE(?, assigned_area_id),
-           assigned_ward_no = COALESCE(?, assigned_ward_no),
-           home_lat = ?,
-           home_lng = ?,
-           home_label = COALESCE(?, home_label),
-           is_active = COALESCE(?, is_active)
-       WHERE id = ?`,
-      assigned_area_id ?? null,
-      assigned_ward_no != null ? Number(assigned_ward_no) : null,
-      home_lat !== undefined ? (home_lat === '' || home_lat === null ? null : Number(home_lat)) : existing.home_lat,
-      home_lng !== undefined ? (home_lng === '' || home_lng === null ? null : Number(home_lng)) : existing.home_lng,
-      home_label ?? null,
-      is_active != null ? (is_active ? 1 : 0) : null,
-      id
-    );
-
-    const updated = await store.get(
-      `SELECT w.*, a.name_bn as area_name_bn FROM workers w LEFT JOIN areas a ON a.id = w.assigned_area_id WHERE w.id = ?`,
-      id
-    );
-    broadcast('WORKER_UPDATED', updated);
-    res.json({ worker: updated });
-  }));
-
-  // --- SESSIONS ---
-  app.post('/api/sessions/start', asyncHandler(async (req, res) => {
-    const { worker_id, area_id, ward_no, lat, lng, accuracy = 12, source = 'gps' } = req.body || {};
-    if (!worker_id) return res.status(400).json({ error: 'worker_id required' });
-
-    const worker = await store.get('SELECT * FROM workers WHERE id = ?', worker_id);
-    if (!worker) return res.status(404).json({ error: 'কর্মী পাওয়া যায়নি।' });
+    const worker = await store.get('SELECT * FROM workers WHERE id = ?', workerId);
+    if (!worker) return res.status(404).json({ error: 'কর্মী প্রোফাইল পাওয়া যায়নি।' });
 
     const nowIso = new Date().toISOString();
-    await store.run(`UPDATE field_sessions SET status = 'ended', ended_at = ? WHERE worker_id = ? AND status = 'active'`, nowIso, worker_id);
+    await store.run(
+      `UPDATE field_sessions SET status = 'ended', ended_at = ? WHERE worker_id = ? AND workspace_id = ? AND status = 'active'`,
+      nowIso,
+      workerId,
+      wsId
+    );
 
     const sessionId = `ses-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const targetArea = area_id || worker.assigned_area_id || 'trishal-pourashava';
     const targetWard = Number(ward_no || worker.assigned_ward_no || 1);
 
     await store.run(
-      `INSERT INTO field_sessions (id, worker_id, area_id, ward_no, status, started_at)
-       VALUES (?, ?, ?, ?, 'active', ?)`,
+      `INSERT INTO field_sessions (id, worker_id, area_id, ward_no, workspace_id, status, started_at)
+       VALUES (?, ?, ?, ?, ?, 'active', ?)`,
       sessionId,
-      worker_id,
+      workerId,
       targetArea,
       targetWard,
+      wsId,
       nowIso
     );
 
@@ -592,7 +998,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
         `INSERT INTO location_points (session_id, worker_id, lat, lng, accuracy, speed, source, recorded_at)
          VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
         sessionId,
-        worker_id,
+        workerId,
         lat,
         lng,
         accuracy,
@@ -606,7 +1012,15 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
         lng,
         accuracy,
         nowIso,
-        worker_id
+        workerId
+      );
+      await store.run(
+        `UPDATE users SET last_lat = ?, last_lng = ?, last_accuracy = ?, last_seen_at = ? WHERE id = ?`,
+        lat,
+        lng,
+        accuracy,
+        nowIso,
+        workerId
       );
     }
 
@@ -619,34 +1033,48 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
       sessionId
     );
 
-    await logAudit('SESSION_STARTED', worker.name, sessionId, `${worker.name} ${session.area_name_bn} (ওয়ার্ড ${targetWard})-এ ফিল্ড পাথওয়ে শুরু করেছেন।`);
-    broadcast('SESSION_STARTED', { session, lat, lng });
+    await logAudit(
+      'SESSION_STARTED',
+      req.auth.name,
+      sessionId,
+      `${req.auth.name} ${session.area_name_bn} (ওয়ার্ড ${targetWard})-এ ফিল্ড পাথওয়ে শুরু করেছেন।`,
+      {},
+      wsId
+    );
+    broadcast('SESSION_STARTED', { session, lat, lng }, wsId);
     res.status(201).json({ session });
   }));
 
-  app.post('/api/sessions/:id/end', asyncHandler(async (req, res) => {
+  app.post('/api/sessions/:id/end', requireAuth, requireRole('super_admin', 'admin', 'sub_admin', 'worker'), asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const nowIso = new Date().toISOString();
-    const existing = await store.get('SELECT * FROM field_sessions WHERE id = ?', id);
+    const existing = await store.get('SELECT * FROM field_sessions WHERE id = ? AND workspace_id = ?', id, req.workspaceId);
     if (!existing) return res.status(404).json({ error: 'সেশন পাওয়া যায়নি।' });
+    if (req.auth.role === 'worker' && existing.worker_id !== req.auth.id) {
+      return res.status(403).json({ error: 'অন্য কর্মীর সেশন বন্ধ করা যাবে না।' });
+    }
 
+    const nowIso = new Date().toISOString();
     await store.run(`UPDATE field_sessions SET status = 'ended', ended_at = ? WHERE id = ?`, nowIso, id);
     const updated = await store.get('SELECT * FROM field_sessions WHERE id = ?', id);
-    broadcast('SESSION_ENDED', updated);
+    broadcast('SESSION_ENDED', updated, req.workspaceId);
     res.json({ session: updated });
   }));
 
-  app.get('/api/sessions', asyncHandler(async (req, res) => {
+  app.get('/api/sessions', requireAuth, requireRole('super_admin', 'admin', 'sub_admin', 'worker'), asyncHandler(async (req, res) => {
     const { worker_id, area_id } = req.query;
     let sql = `
       SELECT s.*, w.name as worker_name, w.phone as worker_phone, a.name_bn as area_name_bn, a.name_en as area_name_en
       FROM field_sessions s
       JOIN workers w ON w.id = s.worker_id
       JOIN areas a ON a.id = s.area_id
-      WHERE 1=1
+      WHERE s.workspace_id = ?
     `;
-    const params = [];
-    if (worker_id) {
+    const params = [req.workspaceId];
+
+    if (req.auth.role === 'worker') {
+      sql += ' AND s.worker_id = ?';
+      params.push(req.auth.id);
+    } else if (worker_id) {
       sql += ' AND s.worker_id = ?';
       params.push(worker_id);
     }
@@ -659,7 +1087,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     res.json({ sessions });
   }));
 
-  app.get('/api/sessions/:id/pathway', asyncHandler(async (req, res) => {
+  app.get('/api/sessions/:id/pathway', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
     const { id } = req.params;
     const session = await store.get(
       `SELECT s.*, w.name as worker_name, w.home_lat, w.home_lng, w.home_label, a.name_bn as area_name_bn, a.name_en as area_name_en,
@@ -667,13 +1095,18 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
        FROM field_sessions s
        JOIN workers w ON w.id = s.worker_id
        JOIN areas a ON a.id = s.area_id
-       WHERE s.id = ?`,
-      id
+       WHERE s.id = ? AND s.workspace_id = ?`,
+      id,
+      req.workspaceId
     );
     if (!session) return res.status(404).json({ error: 'সেশন পাওয়া যায়নি।' });
 
     const points = await store.all(`SELECT * FROM location_points WHERE session_id = ? ORDER BY recorded_at ASC, id ASC`, id);
-    const subs = await store.all(`SELECT * FROM beneficiaries WHERE session_id = ? ORDER BY created_at ASC`, id);
+    const subs = await store.all(
+      `SELECT * FROM beneficiaries WHERE session_id = ? AND workspace_id = ? ORDER BY created_at ASC`,
+      id,
+      req.workspaceId
+    );
     res.json({
       session,
       points,
@@ -681,18 +1114,26 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     });
   }));
 
-  // --- LIVE LOCATION TRACKING ---
-  app.post('/api/locations', asyncHandler(async (req, res) => {
+  app.post('/api/locations', requireAuth, requireRole('super_admin', 'admin', 'sub_admin', 'worker'), asyncHandler(async (req, res) => {
     const body = req.body || {};
     const points = Array.isArray(body.points) ? body.points : [body];
     if (points.length === 0) return res.status(400).json({ error: 'No location points provided' });
 
     const results = [];
     let latestBroadcast = null;
+    const wsId = req.workspaceId;
 
     for (const pt of points) {
-      const { session_id, worker_id, lat, lng, accuracy = 12, speed = 0, heading = 0, source = 'gps', recorded_at } = pt;
-      if (!session_id || !worker_id || typeof lat !== 'number' || typeof lng !== 'number') continue;
+      const { session_id, lat, lng, accuracy = 12, speed = 0, heading = 0, source = 'gps', recorded_at } = pt;
+      const worker_id = req.auth.id;
+      if (!session_id || typeof lat !== 'number' || typeof lng !== 'number') continue;
+
+      const sesCheck = await store.get(
+        'SELECT id FROM field_sessions WHERE id = ? AND workspace_id = ?',
+        session_id,
+        wsId
+      );
+      if (!sesCheck) continue;
 
       const prevPt = await store.get(
         `SELECT lat, lng, recorded_at FROM location_points WHERE session_id = ? ORDER BY id DESC LIMIT 1`,
@@ -739,6 +1180,14 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
         ts,
         worker_id
       );
+      await store.run(
+        `UPDATE users SET last_lat = ?, last_lng = ?, last_accuracy = ?, last_seen_at = ? WHERE id = ?`,
+        lat,
+        lng,
+        accuracy,
+        ts,
+        worker_id
+      );
 
       const savedPoint = {
         id: Number(info.lastInsertRowid),
@@ -765,14 +1214,16 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
          WHERE w.id = ?`,
         latestBroadcast.worker_id
       );
-      broadcast('WORKER_LOCATION', { ...latestBroadcast, worker });
+      broadcast('WORKER_LOCATION', { ...latestBroadcast, worker }, wsId);
     }
 
     res.status(201).json({ saved: results.length, points: results });
   }));
 
-  // --- BENEFICIARIES ---
-  app.get('/api/beneficiaries', asyncHandler(async (req, res) => {
+  // =====================================================================
+  // BENEFICIARIES (Strictly workspace-isolated!)
+  // =====================================================================
+  app.get('/api/beneficiaries', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
     const { area_id, ward_no, worker_id, status, govt_aid, search } = req.query;
     let sql = `
       SELECT b.*,
@@ -786,9 +1237,9 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
       FROM beneficiaries b
       JOIN areas a ON a.id = b.area_id
       JOIN workers w ON w.id = b.worker_id
-      WHERE 1=1
+      WHERE b.workspace_id = ?
     `;
-    const params = [];
+    const params = [req.workspaceId];
 
     if (area_id && area_id !== 'all') {
       sql += ' AND b.area_id = ?';
@@ -823,11 +1274,13 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     });
   }));
 
-  app.post('/api/beneficiaries', asyncHandler(async (req, res) => {
+  app.post('/api/beneficiaries', requireAuth, requireRole('super_admin', 'admin', 'sub_admin', 'worker'), asyncHandler(async (req, res) => {
     const body = req.body || {};
+    const worker_id = req.auth.id;
+    const wsId = req.workspaceId;
+
     const {
       session_id,
-      worker_id,
       area_id,
       ward_no,
       full_name,
@@ -863,7 +1316,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
       beneficiary_photo_base64
     } = body;
 
-    if (!worker_id || !full_name || !father_or_husband || !para_village) {
+    if (!full_name || !father_or_husband || !para_village) {
       return res.status(400).json({ error: 'কমপক্ষে নাম, পিতা/স্বামীর নাম এবং গ্রাম/পাড়া পূরণ করুন।' });
     }
     if (typeof lat !== 'number' || typeof lng !== 'number') {
@@ -886,8 +1339,9 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
 
     const cutoffIso = new Date(Date.now() - 45 * 60_000).toISOString();
     const recentWorkerSubmissions = await store.all(
-      `SELECT id, lat, lng, created_at FROM beneficiaries WHERE worker_id = ? AND created_at >= ?`,
+      `SELECT id, lat, lng, created_at FROM beneficiaries WHERE worker_id = ? AND workspace_id = ? AND created_at >= ?`,
       worker_id,
+      wsId,
       cutoffIso
     );
 
@@ -895,11 +1349,11 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     const cleanPhone = String(phone || '').trim();
 
     const duplicateNidRecord = cleanNid
-      ? await store.get(`SELECT id, full_name, area_id FROM beneficiaries WHERE nid = ? AND nid <> '' LIMIT 1`, cleanNid)
+      ? await store.get(`SELECT id, full_name, area_id FROM beneficiaries WHERE workspace_id = ? AND nid = ? AND nid <> '' LIMIT 1`, wsId, cleanNid)
       : null;
 
     const duplicatePhoneRecord = cleanPhone
-      ? await store.get(`SELECT id, full_name, area_id FROM beneficiaries WHERE phone = ? AND phone <> '' LIMIT 1`, cleanPhone)
+      ? await store.get(`SELECT id, full_name, area_id FROM beneficiaries WHERE workspace_id = ? AND phone = ? AND phone <> '' LIMIT 1`, wsId, cleanPhone)
       : null;
 
     const priority = computePriorityScore({
@@ -943,7 +1397,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
 
     await store.run(
       `INSERT INTO beneficiaries (
-        id, session_id, worker_id, area_id, ward_no, full_name, father_or_husband, nid, phone,
+        id, session_id, worker_id, area_id, ward_no, workspace_id, full_name, father_or_husband, nid, phone,
         family_members, monthly_income, category, house_type, earner_status, land_status,
         govt_aid_status, govt_aid_program, govt_aid_detail, priority_score, priority_tier,
         para_village, holding_no, notes,
@@ -952,12 +1406,13 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
         approach_distance_m, distance_from_area_center_m, within_assigned_area,
         distance_from_worker_home_m, near_worker_home, nearby_submissions_count,
         source, house_photo_path, beneficiary_photo_path, trust_score, fraud_flags, verification_status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       session_id || null,
       worker_id,
       targetAreaId,
       Number(ward_no || worker.assigned_ward_no || 1),
+      wsId,
       String(full_name).trim(),
       String(father_or_husband).trim(),
       cleanNid,
@@ -1021,23 +1476,28 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     const parsed = { ...created, fraud_flags: parseFlags(created.fraud_flags) };
     await logAudit(
       'SUBMISSION_CREATED',
-      worker.name,
+      req.auth.name,
       id,
-      `${worker.name} "${parsed.full_name}" (${parsed.area_name_bn}, ওয়ার্ড ${parsed.ward_no})-এর তথ্য সাবমিট করেছেন।`,
-      { trust_score: parsed.trust_score, priority_score: parsed.priority_score }
+      `${req.auth.name} "${parsed.full_name}" (${parsed.area_name_bn}, ওয়ার্ড ${parsed.ward_no})-এর তথ্য সাবমিট করেছেন।`,
+      { trust_score: parsed.trust_score, priority_score: parsed.priority_score },
+      wsId
     );
-    broadcast('NEW_SUBMISSION', parsed);
+    broadcast('NEW_SUBMISSION', parsed, wsId);
 
     res.status(201).json({ beneficiary: parsed, evaluation, priority });
   }));
 
-  app.patch('/api/beneficiaries/:id/verify', asyncHandler(async (req, res) => {
+  app.patch('/api/beneficiaries/:id/verify', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
     const { id } = req.params;
     const { status, admin_note = '' } = req.body || {};
     if (!['approved', 'flagged', 'rejected', 'pending'].includes(status)) {
       return res.status(400).json({ error: 'Invalid status' });
     }
-    const existing = await store.get('SELECT id, full_name FROM beneficiaries WHERE id = ?', id);
+    const existing = await store.get(
+      'SELECT id, full_name FROM beneficiaries WHERE id = ? AND workspace_id = ?',
+      id,
+      req.workspaceId
+    );
     if (!existing) return res.status(404).json({ error: 'তথ্য পাওয়া যায়নি।' });
 
     await store.run(
@@ -1059,15 +1519,26 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     );
 
     const parsed = { ...updated, fraud_flags: parseFlags(updated.fraud_flags) };
-    await logAudit('ADMIN_VERIFIED', 'অ্যাডমিন', id, `"${existing.full_name}"-এর স্ট্যাটাস "${status}" করা হয়েছে।`);
-    broadcast('SUBMISSION_VERIFIED', parsed);
+    await logAudit(
+      'ADMIN_VERIFIED',
+      req.auth.name,
+      id,
+      `"${existing.full_name}"-এর স্ট্যাটাস "${status}" করা হয়েছে।`,
+      {},
+      req.workspaceId
+    );
+    broadcast('SUBMISSION_VERIFIED', parsed, req.workspaceId);
     res.json({ beneficiary: parsed });
   }));
 
-  app.patch('/api/beneficiaries/:id/peer-verify', asyncHandler(async (req, res) => {
+  app.patch('/api/beneficiaries/:id/peer-verify', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const { peer_verified = true, peer_verified_by = 'অ্যাডমিন ক্রস-চেক', peer_note = '' } = req.body || {};
-    const existing = await store.get('SELECT id, full_name FROM beneficiaries WHERE id = ?', id);
+    const { peer_verified = true, peer_verified_by = req.auth.name, peer_note = '' } = req.body || {};
+    const existing = await store.get(
+      'SELECT id, full_name FROM beneficiaries WHERE id = ? AND workspace_id = ?',
+      id,
+      req.workspaceId
+    );
     if (!existing) return res.status(404).json({ error: 'তথ্য পাওয়া যায়নি।' });
 
     const nowIso = new Date().toISOString();
@@ -1091,17 +1562,27 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     );
 
     const parsed = { ...updated, fraud_flags: parseFlags(updated.fraud_flags) };
-    await logAudit('PEER_CROSS_CHECK', String(peer_verified_by), id, `"${existing.full_name}"-এর ক্রস-চেক হালনাগাদ হয়েছে।`);
-    broadcast('SUBMISSION_VERIFIED', parsed);
+    await logAudit(
+      'PEER_CROSS_CHECK',
+      String(peer_verified_by),
+      id,
+      `"${existing.full_name}"-এর ক্রস-চেক হালনাগাদ হয়েছে।`,
+      {},
+      req.workspaceId
+    );
+    broadcast('SUBMISSION_VERIFIED', parsed, req.workspaceId);
     res.json({ beneficiary: parsed });
   }));
 
-  app.get('/api/audit-logs', asyncHandler(async (_req, res) => {
-    const logs = await store.all('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100');
+  app.get('/api/audit-logs', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
+    const logs = await store.all(
+      'SELECT * FROM audit_logs WHERE workspace_id = ? ORDER BY id DESC LIMIT 100',
+      req.workspaceId
+    );
     res.json({ logs });
   }));
 
-  app.get('/api/public-report', asyncHandler(async (req, res) => {
+  app.get('/api/public-report', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
     const { area_id, ward_no, only_verified = 'false' } = req.query;
     let sql = `
       SELECT b.id, b.full_name, b.father_or_husband, b.nid, b.phone,
@@ -1114,9 +1595,9 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
       FROM beneficiaries b
       JOIN areas a ON a.id = b.area_id
       JOIN workers w ON w.id = b.worker_id
-      WHERE b.verification_status <> 'rejected' AND b.verification_status <> 'flagged'
+      WHERE b.workspace_id = ? AND b.verification_status <> 'rejected' AND b.verification_status <> 'flagged'
     `;
-    const params = [];
+    const params = [req.workspaceId];
     if (area_id && area_id !== 'all') {
       sql += ' AND b.area_id = ?';
       params.push(area_id);
@@ -1151,9 +1632,10 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     res.json({ generated_at: new Date().toISOString(), summary, entries: rows });
   }));
 
-  app.get('/api/stats', asyncHandler(async (_req, res) => {
-    const totals = await store.get(`
-      SELECT
+  app.get('/api/stats', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
+    const wsId = req.workspaceId;
+    const totals = await store.get(
+      `SELECT
         COUNT(*) as total_beneficiaries,
         SUM(CASE WHEN verification_status = 'approved' THEN 1 ELSE 0 END) as approved,
         SUM(CASE WHEN verification_status = 'pending' THEN 1 ELSE 0 END) as pending,
@@ -1163,17 +1645,21 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
         SUM(CASE WHEN govt_aid_status IN ('stopped', 'transferred') THEN 1 ELSE 0 END) as aid_deprived_count,
         ROUND(AVG(trust_score)) as avg_trust_score
       FROM beneficiaries
-    `);
+      WHERE workspace_id = ?`,
+      wsId
+    );
 
-    const activeSessions = await store.get(`
-      SELECT COUNT(*) as active_sessions, COALESCE(SUM(total_distance_m), 0) as active_distance_m
-      FROM field_sessions WHERE status = 'active'
-    `);
+    const activeSessions = await store.get(
+      `SELECT COUNT(*) as active_sessions, COALESCE(SUM(total_distance_m), 0) as active_distance_m
+       FROM field_sessions WHERE workspace_id = ? AND status = 'active'`,
+      wsId
+    );
 
-    const totalDistance = await store.get(`
-      SELECT COALESCE(SUM(total_distance_m), 0) as total_distance_m, COUNT(*) as total_sessions
-      FROM field_sessions
-    `);
+    const totalDistance = await store.get(
+      `SELECT COALESCE(SUM(total_distance_m), 0) as total_distance_m, COUNT(*) as total_sessions
+       FROM field_sessions WHERE workspace_id = ?`,
+      wsId
+    );
 
     res.json({
       total_beneficiaries: Number(totals?.total_beneficiaries || 0),
@@ -1190,7 +1676,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     });
   }));
 
-  app.get('/api/export/csv', asyncHandler(async (req, res) => {
+  app.get('/api/export/csv', requireAuth, requireRole('super_admin', 'admin', 'sub_admin'), asyncHandler(async (req, res) => {
     const { area_id, status } = req.query;
     let sql = `
       SELECT b.id, b.full_name, b.father_or_husband, b.nid, b.phone, b.category, b.house_type,
@@ -1201,9 +1687,9 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
       FROM beneficiaries b
       JOIN areas a ON a.id = b.area_id
       JOIN workers w ON w.id = b.worker_id
-      WHERE 1=1
+      WHERE b.workspace_id = ?
     `;
-    const params = [];
+    const params = [req.workspaceId];
     if (area_id && area_id !== 'all') {
       sql += ' AND b.area_id = ?';
       params.push(area_id);
@@ -1260,9 +1746,6 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
   return { app, server, store, wss, port };
 }
 
-/**
- * 10-Minute Render Keep-Alive Loop with retry handling
- */
 function startKeepAliveLoop() {
   const targetUrl =
     process.env.KEEP_ALIVE_URL ||
@@ -1284,22 +1767,24 @@ function startKeepAliveLoop() {
           return;
         }
       } catch (err) {
-        console.warn(`[Keep-Alive] attempt ${attempt} failed: ${err.message}`);
+        if (attempt === 2) {
+          console.warn(`[Keep-Alive] failed after 2 attempts: ${err.message}`);
+        }
       }
     }
   };
 
-  console.log(`[Keep-Alive] Enabled every ${intervalMin} min -> ${targetUrl}`);
+  console.log(`[Keep-Alive] Scheduled every ${intervalMin} min -> ${targetUrl}`);
   return setInterval(pingOnce, intervalMs);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
-if (isMain) {
-  const port = Number(process.env.PORT || 4500);
-  createAppServer({ port })
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (isDirectRun) {
+  const PORT = Number(process.env.PORT || 4500);
+  createAppServer({ port: PORT })
     .then(({ server, store }) => {
-      server.listen(port, () => {
-        console.log(`Trishal Relief Tracker running on http://localhost:${port} [DB: ${store.engine}]`);
+      server.listen(PORT, () => {
+        console.log(`\n🚀 ত্রিশাল সহায়তা জরিপ ও লাইভ পাথওয়ে সার্ভার চালু হয়েছে: http://localhost:${PORT} [DB: ${store.engine}]\n`);
         startKeepAliveLoop();
       });
     })

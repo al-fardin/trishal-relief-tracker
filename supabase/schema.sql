@@ -12,12 +12,63 @@ CREATE TABLE IF NOT EXISTS areas (
   radius_m INTEGER NOT NULL DEFAULT 4000
 );
 
+CREATE TABLE IF NOT EXISTS workspaces (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  owner_email TEXT NOT NULL,
+  created_by_email TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  recovery_hash TEXT DEFAULT '',
+  phone TEXT DEFAULT '',
+  home_lat DOUBLE PRECISION,
+  home_lng DOUBLE PRECISION,
+  home_label TEXT DEFAULT '',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  last_lat DOUBLE PRECISION,
+  last_lng DOUBLE PRECISION,
+  last_accuracy DOUBLE PRECISION,
+  last_seen_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS email_grants (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL CHECK (role IN ('super_admin', 'admin', 'sub_admin', 'worker')),
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  assigned_area_id TEXT REFERENCES areas(id),
+  assigned_ward_no INTEGER DEFAULT 1,
+  granted_by_email TEXT NOT NULL,
+  note TEXT DEFAULT '',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS password_resets (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  code TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS workers (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
+  email TEXT DEFAULT '',
   phone TEXT NOT NULL UNIQUE,
   pin TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'worker' CHECK (role IN ('admin', 'worker')),
+  role TEXT NOT NULL DEFAULT 'worker',
+  workspace_id TEXT NOT NULL DEFAULT 'ws-master',
   assigned_area_id TEXT REFERENCES areas(id),
   assigned_ward_no INTEGER,
   home_lat DOUBLE PRECISION,
@@ -149,6 +200,11 @@ INSERT INTO areas (id, name_bn, name_en, type, wards, center_lat, center_lng, ra
   ('mathbari', 'মঠবাড়ী ইউনিয়ন', 'Mathbari Union', 'union', 9, 24.5130, 90.4520, 4300),
   ('mokshapur', 'মোক্ষপুর ইউনিয়ন', 'Mokshapur Union', 'union', 9, 24.4960, 90.3420, 4500),
   ('amirabari', 'আমিরাবাড়ী ইউনিয়ন', 'Amirabari Union', 'union', 9, 24.4769, 90.4266, 4500)
+ON CONFLICT (id) DO NOTHING;
+
+-- Ensure Master Workspace for Super Admin
+INSERT INTO workspaces (id, name, owner_email, created_by_email) VALUES
+  ('ws-master', 'ত্রিশাল মাস্টার ওয়ার্কস্পেস', 'fardintanvir286@gmail.com', 'fardintanvir286@gmail.com')
 ON CONFLICT (id) DO NOTHING;
 
 -- Seed initial Trishal demo accounts

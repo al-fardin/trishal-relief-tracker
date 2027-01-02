@@ -2,20 +2,20 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 class AppColors {
-  static const Color mist = Color(0xFFEEF0F5);
-  static const Color surface = Color(0xFFF6F7FB);
+  static const Color mist = Color(0xFFF4F3EF); // Warm alabaster stone canvas
+  static const Color surface = Color(0xFFF7F6F2); // Soft paper recessed field
   static const Color pureWhite = Color(0xFFFFFFFF);
-  static const Color ink = Color(0xFF1C1C2B);
-  static const Color inkSoft = Color(0xFF2B2B3F);
-  static const Color sun = Color(0xFFFFD52E);
-  static const Color sunSoft = Color(0xFFFFF6CC);
-  static const Color ash = Color(0xFF8A8D9F);
-  static const Color line = Color(0x141C1C2B);
-  static const Color lineStrong = Color(0x261C1C2B);
-  static const Color emerald = Color(0xFF16A34A);
-  static const Color emeraldSoft = Color(0xFFDCFCE7);
-  static const Color danger = Color(0xFFDC2626);
-  static const Color dangerSoft = Color(0xFFFEE2E2);
+  static const Color ink = Color(0xFF14161F); // Deep carbon ink
+  static const Color inkSoft = Color(0xFF242736);
+  static const Color sun = Color(0xFFE9B424); // Restrained warm amber-gold
+  static const Color sunSoft = Color(0xFFFDF6DF);
+  static const Color ash = Color(0xFF6E7280);
+  static const Color line = Color(0x1314161F);
+  static const Color lineStrong = Color(0x2414161F);
+  static const Color emerald = Color(0xFF1F7A54);
+  static const Color emeraldSoft = Color(0xFFF0F9F4);
+  static const Color danger = Color(0xFFB42318);
+  static const Color dangerSoft = Color(0xFFFDF2F2);
   static const Color navBlue = Color(0xFF2563EB);
   static const Color navBlueSoft = Color(0xFFDBEAFE);
 }
@@ -50,21 +50,21 @@ class AppTheme {
 
   static List<BoxShadow> get cardShadow => const [
         BoxShadow(
-          color: Color(0x121C1C2B),
-          blurRadius: 24,
-          offset: Offset(0, 8),
+          color: Color(0x0B14161F),
+          blurRadius: 16,
+          offset: Offset(0, 3),
         ),
         BoxShadow(
-          color: Color(0x061C1C2B),
-          blurRadius: 4,
+          color: Color(0x0614161F),
+          blurRadius: 2,
           offset: Offset(0, 1),
         ),
       ];
 
   static List<BoxShadow> get pillShadow => const [
         BoxShadow(
-          color: Color(0x2E1C1C2B),
-          blurRadius: 22,
+          color: Color(0x3614161F),
+          blurRadius: 24,
           offset: Offset(0, 10),
         ),
       ];
@@ -91,19 +91,19 @@ class AppTheme {
         filled: true,
         fillColor: AppColors.surface,
         isDense: true,
-        hintStyle: bn(13, color: AppColors.ash),
+        hintStyle: bn(13, color: const Color(0xFF9A9DA8)),
         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(14),
           borderSide: const BorderSide(color: AppColors.line),
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(14),
           borderSide: const BorderSide(color: AppColors.line),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: const BorderSide(color: AppColors.ink, width: 1.4),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: AppColors.ink, width: 1.3),
         ),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
@@ -130,7 +130,7 @@ class AppTheme {
   }
 }
 
-/// Floating minimalist white card matching the light reference UI
+/// Handcrafted paper-surface elevated card with hairline border
 class SoftCard extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry padding;
@@ -142,7 +142,7 @@ class SoftCard extends StatelessWidget {
     required this.child,
     this.padding = const EdgeInsets.all(16),
     this.backgroundColor,
-    this.radius = 24,
+    this.radius = 22,
   });
 
   @override
@@ -151,6 +151,7 @@ class SoftCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: backgroundColor ?? AppColors.pureWhite,
         borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: AppColors.line, width: 1),
         boxShadow: AppTheme.cardShadow,
       ),
       padding: padding,
@@ -159,7 +160,7 @@ class SoftCard extends StatelessWidget {
   }
 }
 
-/// Deep midnight ink rounded-square icon badge (signature motif from reference)
+/// Refined carbon-ink rounded-square icon tile
 class InkIconTile extends StatelessWidget {
   final IconData icon;
   final double size;
@@ -170,8 +171,8 @@ class InkIconTile extends StatelessWidget {
   const InkIconTile({
     super.key,
     required this.icon,
-    this.size = 40,
-    this.iconSize = 19,
+    this.size = 38,
+    this.iconSize = 18,
     this.bg = AppColors.ink,
     this.fg = AppColors.pureWhite,
   });
@@ -183,14 +184,7 @@ class InkIconTile extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x221C1C2B),
-            blurRadius: 12,
-            offset: Offset(0, 4),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(13),
       ),
       alignment: Alignment.center,
       child: Icon(icon, size: iconSize, color: fg),

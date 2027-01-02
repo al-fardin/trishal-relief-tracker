@@ -140,8 +140,19 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
     }
 
     const repo = process.env.GITHUB_REPO || 'al-fardin/trishal-relief-tracker';
+    let pubspecVersion = '1.3.0';
+    try {
+      const pubspecPath = path.join(ROOT_DIR, 'flutter_app', 'pubspec.yaml');
+      if (fs.existsSync(pubspecPath)) {
+        const m = fs.readFileSync(pubspecPath, 'utf8').match(/^version:\s*([0-9]+\.[0-9]+\.[0-9]+)/m);
+        if (m) pubspecVersion = m[1];
+      }
+    } catch {
+      // keep default
+    }
+
     const fallback = {
-      latest_version: process.env.LATEST_APP_VERSION || '1.2.0',
+      latest_version: process.env.LATEST_APP_VERSION || pubspecVersion,
       apk_url: `https://github.com/${repo}/releases/latest/download/trishal-survey-arm64.apk`,
       release_url: `https://github.com/${repo}/releases/latest`,
       release_notes: 'ত্রিশাল সহায়তা জরিপ সর্বশেষ সংস্করণ।',
@@ -156,7 +167,7 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
       });
       if (ghRes.ok) {
         const rel = await ghRes.json();
-        const tag = String(rel.tag_name || 'v1.2.0').replace(/^v/i, '');
+        const tag = String(rel.tag_name || `v${pubspecVersion}`).replace(/^v/i, '');
         const assets = Array.isArray(rel.assets) ? rel.assets : [];
         const arm64Asset =
           assets.find((a) => /arm64.*\.apk$/i.test(a.name)) ||
@@ -172,6 +183,20 @@ export async function createAppServer({ dbPath, databaseUrl = process.env.DATABA
           arch: 'arm64-v8a',
           force_update: false
         };
+        cachedVersionAt = now;
+        return res.json(cachedVersionInfo);
+      }
+
+      // Rate-limit-free fallback: follow GitHub /releases/latest redirect to read exact tag
+      const redir = await fetch(`https://github.com/${repo}/releases/latest`, {
+        method: 'HEAD',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000)
+      });
+      const loc = redir.headers.get('location') || '';
+      const tagMatch = loc.match(/\/releases\/tag\/v?([0-9]+\.[0-9]+\.[0-9]+)/i);
+      if (tagMatch) {
+        cachedVersionInfo = { ...fallback, latest_version: tagMatch[1] };
         cachedVersionAt = now;
         return res.json(cachedVersionInfo);
       }
